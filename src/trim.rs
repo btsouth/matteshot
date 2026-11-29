@@ -581,7 +581,9 @@ pub fn probe_editor(
 /// SinkWriter::Finalize alone does not prove the container is usable.
 pub fn validate_video(path: &Path) -> Result<()> {
     let bytes = std::fs::metadata(path)
-        .with_context(|| format!("read video metadata for {}", path.display()))?
+        // No path in the context: this error is shown, logged and classified
+        // far from here, and the caller already knows which file it passed.
+        .context("read video metadata")?
         .len();
     if bytes < 512 {
         anyhow::bail!("video is unexpectedly small ({bytes} bytes)");

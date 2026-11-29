@@ -16,6 +16,10 @@ layout/DPI, theme, and audio mode with the result.
 - [ ] A cross-monitor region has the expected bounds and DPI on both displays.
 - [ ] Esc restores the desktop without saving, copying, or leaving a surface behind.
 - [ ] PrtScn from the picker or either editor returns to capture and replaces only the pending shot.
+- [ ] Alt+PrtScn, Win+PrtScn and Win+Alt+PrtScn do what Windows does with them and do not open the overlay.
+- [ ] Hold Shift, Ctrl, Alt or Win, open the overlay (tray click for the last three), release the key while it is up, then finish or cancel: the modifier is not stuck afterwards (typing a letter types it).
+- [ ] Delayed capture: open a menu during the countdown, then click its window in the reopened overlay. The saved image contains the menu.
+- [ ] On a 150% or 200% display the overlay toolbar, picker strip, countdown pill and recording pill are the same physical size as on a 100% one.
 
 ## Picker and zero-touch output
 
@@ -42,6 +46,10 @@ layout/DPI, theme, and audio mode with the result.
 - [ ] Copy keeps the active tab open with a brief confirmation (or closes it when the Settings toggle is off); Save closes only the active tab after output succeeds.
 - [ ] A tall scroll capture with 16:9 or 1:1 Copy/Save stays responsive and lands at Email/Compact/Original size; Original reports a ~4K-class frame, not a 35k-wide canvas.
 - [ ] If saving or clipboard copy fails, the error is visible and the active tab remains open.
+- [ ] A caption or arrow that runs past the edge of the capture is cut at the content edge in the preview, and Copy/Save match it exactly.
+- [ ] Picking Text leaves the Arrow/Box colour alone; a caption keeps its own colour chip, and the next arrow is still the colour it was.
+- [ ] Ctrl+S saves and closes the tab. Ctrl+A, Ctrl+R, Ctrl+T, Ctrl+B and Ctrl+P arm no tool.
+- [ ] With an annotation or crop not yet copied or saved, Esc, Ctrl+W, the tab's ×, a middle click and the window's X all ask first: Yes saves then closes, No closes, Cancel keeps the tab. After Copy or Save, or with no edits, they close without asking.
 
 ## Recording and video editor
 
@@ -55,6 +63,7 @@ layout/DPI, theme, and audio mode with the result.
 - [ ] Export progress advances; cancellation keeps the original and removes incomplete output.
 - [ ] Successful export preserves audio, never overwrites an earlier edit, and copies the edit.
 - [ ] Clipboard failure reports "saved" without claiming the file was copied.
+- [ ] A capture failure partway through a recording (disable the display adapter in Device Manager mid-recording) keeps what was recorded and opens it with "ended early after a capture error", instead of deleting it.
 - [ ] Closing after export reveals the edited file; Original actions still target the original.
 
 ## Scrolling, display, and lifecycle

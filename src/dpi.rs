@@ -32,6 +32,19 @@ fn scale_of(dpi: u32) -> f32 {
     }
 }
 
+/// A measurement designed at 96 DPI, in device pixels at `scale`.
+///
+/// Rounded, and a non-zero measurement never collapses to nothing: a one
+/// pixel inset or border must survive a scale below 100%.
+pub fn px(value: i32, scale: f32) -> i32 {
+    let scaled = (value as f32 * scale).round() as i32;
+    if scaled == 0 {
+        value.signum()
+    } else {
+        scaled
+    }
+}
+
 pub fn scale_for_monitor(monitor: HMONITOR) -> f32 {
     let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
     unsafe {
@@ -138,7 +151,7 @@ pub unsafe fn suggested_origin(lparam: LPARAM) -> Option<(i32, i32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{scale_from_message, scale_of, suggested_origin};
+    use super::{px, scale_from_message, scale_of, suggested_origin};
     use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
 
     #[test]
@@ -151,6 +164,21 @@ mod tests {
         // Nothing usable must read as 100%, never as zero: a zero scale would
         // multiply every control in the window down to nothing.
         assert_eq!(scale_of(0), 1.0);
+    }
+
+    #[test]
+    fn px_scales_design_measurements_to_the_monitor() {
+        assert_eq!(px(15, 1.0), 15);
+        assert_eq!(px(15, 1.25), 19);
+        assert_eq!(px(15, 1.5), 23);
+        assert_eq!(px(15, 2.0), 30);
+        assert_eq!(px(320, 2.0), 640);
+        // Font heights are negative (character height); the sign survives.
+        assert_eq!(px(-15, 2.0), -30);
+        assert_eq!(px(0, 2.0), 0);
+        // Small insets never vanish.
+        assert_eq!(px(1, 0.4), 1);
+        assert_eq!(px(-1, 0.4), -1);
     }
 
     #[test]

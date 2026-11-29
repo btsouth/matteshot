@@ -61,6 +61,34 @@ pub struct Progress {
     /// recording is still saved, because the chrome around the black region
     /// is often exactly what the user wanted.
     pub protected_content: AtomicBool,
+    /// The capture failed partway (a GPU reset, a lost device) and what had
+    /// been recorded up to then was finalized instead of thrown away.
+    pub ended_early: AtomicBool,
+}
+
+/// What becomes of a recording whose capture loop failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureFailure {
+    /// Finalize the frames already written and publish them.
+    Salvage,
+    /// Nothing worth keeping; the partial file is removed.
+    Discard,
+}
+
+/// Decide whether a failed capture still has a recording to keep.
+///
+/// Any error used to delete the whole file, and an MP4 that was never
+/// finalized has no index, so minutes of recording were unrecoverable after
+/// one failed D3D or Media Foundation call. Frames that were written are
+/// kept. `blank_only` is the one failure that is about the content itself:
+/// a window that showed nothing but black for three seconds (protected
+/// video), where the frames are the problem and not worth saving.
+fn capture_failure_outcome(frames_written: u32, blank_only: bool) -> CaptureFailure {
+    if frames_written == 0 || blank_only {
+        CaptureFailure::Discard
+    } else {
+        CaptureFailure::Salvage
+    }
 }
 
 pub(crate) const DEFAULT_FPS: u32 = 30;
@@ -514,197 +542,222 @@ fn capture_loop(
     let mut staging_desc = D3D11_TEXTURE2D_DESC::default();
     let row_bytes = (out_w * 4) as usize;
 
-    while !progress.stop.load(Ordering::Relaxed) {
-        // The encoder owns the media clock. WGC is change-driven for some
-        // windows and may supply only one frame while their content is static;
-        // duplicate the latest surface into each configured frame slot so
-        // real elapsed time and playback duration still match. High-refresh
-        // sources are naturally reduced to the same slot cadence.
-        let rel = (recording_clock.elapsed().as_nanos() / 100).min(i64::MAX as u128) as i64;
-        let slot = encoder_slot(rel, frame_interval);
-        if last_slot == Some(slot) {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            continue;
-        }
-        let sample_ts = slot * frame_interval;
-        let buf = if let Ok(frame) = pool.TryGetNextFrame() {
-            let surface = frame.Surface()?;
-            let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
-            let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            unsafe { texture.GetDesc(&mut desc) };
-
-            if staging.is_none()
-                || staging_desc.Width != desc.Width
-                || staging_desc.Height != desc.Height
-            {
-                staging_desc = D3D11_TEXTURE2D_DESC {
-                    Usage: D3D11_USAGE_STAGING,
-                    BindFlags: 0,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                    MiscFlags: 0,
-                    ..desc
-                };
-                let mut tex = None;
-                unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut tex))? };
-                staging = tex;
+    // Set when the loop ends because the window never showed anything.
+    let mut blank_only = false;
+    // The loop's errors are collected rather than returned: frames already
+    // written are finalized below instead of being lost with the file.
+    let loop_result = (|| -> Result<()> {
+        while !progress.stop.load(Ordering::Relaxed) {
+            // The encoder owns the media clock. WGC is change-driven for some
+            // windows and may supply only one frame while their content is static;
+            // duplicate the latest surface into each configured frame slot so
+            // real elapsed time and playback duration still match. High-refresh
+            // sources are naturally reduced to the same slot cadence.
+            let rel = (recording_clock.elapsed().as_nanos() / 100).min(i64::MAX as u128) as i64;
+            let slot = encoder_slot(rel, frame_interval);
+            if last_slot == Some(slot) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
             }
-            let stage = staging.as_ref().unwrap();
-            unsafe { context.CopyResource(stage, &texture) };
+            let sample_ts = slot * frame_interval;
+            let buf = if let Ok(frame) = pool.TryGetNextFrame() {
+                let surface = frame.Surface()?;
+                let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
+                let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                unsafe { texture.GetDesc(&mut desc) };
 
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            unsafe { context.Map(stage, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
-            let fresh = unsafe {
-                let src = mapped.pData as *const u8;
-                let result = if let Some(c) = crop {
-                    let src_x = c.left.max(0) as u32;
-                    let src_y = c.top.max(0) as u32;
-                    let mut cropped = vec![0u8; row_bytes * out_h as usize];
-                    for y in 0..out_h {
-                        let sy = (src_y + y).min(desc.Height.saturating_sub(1));
-                        let src_row =
-                            src.add(sy as usize * mapped.RowPitch as usize + src_x as usize * 4);
-                        std::ptr::copy_nonoverlapping(
-                            src_row,
-                            cropped.as_mut_ptr().add(y as usize * row_bytes),
-                            row_bytes.min((desc.Width.saturating_sub(src_x) * 4) as usize),
-                        );
-                    }
-                    cropped
-                } else if desc.Width < out_w
-                    || desc.Height < out_h
-                    || desc.Width.abs_diff(out_w) > 1
-                    || desc.Height.abs_diff(out_h) > 1
+                if staging.is_none()
+                    || staging_desc.Width != desc.Width
+                    || staging_desc.Height != desc.Height
                 {
-                    let source_row = (desc.Width * 4) as usize;
-                    let mut source = vec![0u8; source_row * desc.Height as usize];
-                    for y in 0..desc.Height {
-                        std::ptr::copy_nonoverlapping(
-                            src.add(y as usize * mapped.RowPitch as usize),
-                            source.as_mut_ptr().add(y as usize * source_row),
-                            source_row,
-                        );
-                    }
-                    letterbox_bgra(&source, desc.Width, desc.Height, out_w, out_h)
-                } else {
-                    let mut stable = vec![0u8; row_bytes * out_h as usize];
-                    for y in 0..out_h {
-                        std::ptr::copy_nonoverlapping(
-                            src.add(y as usize * mapped.RowPitch as usize),
-                            stable.as_mut_ptr().add(y as usize * row_bytes),
-                            row_bytes,
-                        );
-                    }
-                    stable
+                    staging_desc = D3D11_TEXTURE2D_DESC {
+                        Usage: D3D11_USAGE_STAGING,
+                        BindFlags: 0,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                        MiscFlags: 0,
+                        ..desc
+                    };
+                    let mut tex = None;
+                    unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut tex))? };
+                    staging = tex;
+                }
+                let stage = staging.as_ref().unwrap();
+                unsafe { context.CopyResource(stage, &texture) };
+
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                unsafe { context.Map(stage, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
+                let fresh = unsafe {
+                    let src = mapped.pData as *const u8;
+                    let result = if let Some(c) = crop {
+                        let src_x = c.left.max(0) as u32;
+                        let src_y = c.top.max(0) as u32;
+                        let mut cropped = vec![0u8; row_bytes * out_h as usize];
+                        for y in 0..out_h {
+                            let sy = (src_y + y).min(desc.Height.saturating_sub(1));
+                            let src_row = src
+                                .add(sy as usize * mapped.RowPitch as usize + src_x as usize * 4);
+                            std::ptr::copy_nonoverlapping(
+                                src_row,
+                                cropped.as_mut_ptr().add(y as usize * row_bytes),
+                                row_bytes.min((desc.Width.saturating_sub(src_x) * 4) as usize),
+                            );
+                        }
+                        cropped
+                    } else if desc.Width < out_w
+                        || desc.Height < out_h
+                        || desc.Width.abs_diff(out_w) > 1
+                        || desc.Height.abs_diff(out_h) > 1
+                    {
+                        let source_row = (desc.Width * 4) as usize;
+                        let mut source = vec![0u8; source_row * desc.Height as usize];
+                        for y in 0..desc.Height {
+                            std::ptr::copy_nonoverlapping(
+                                src.add(y as usize * mapped.RowPitch as usize),
+                                source.as_mut_ptr().add(y as usize * source_row),
+                                source_row,
+                            );
+                        }
+                        letterbox_bgra(&source, desc.Width, desc.Height, out_w, out_h)
+                    } else {
+                        let mut stable = vec![0u8; row_bytes * out_h as usize];
+                        for y in 0..out_h {
+                            std::ptr::copy_nonoverlapping(
+                                src.add(y as usize * mapped.RowPitch as usize),
+                                stable.as_mut_ptr().add(y as usize * row_bytes),
+                                row_bytes,
+                            );
+                        }
+                        stable
+                    };
+                    context.Unmap(stage, 0);
+                    result
                 };
-                context.Unmap(stage, 0);
-                result
+                latest_buf = Some(fresh.clone());
+                fresh
+            } else if let Some(latest) = &latest_buf {
+                latest.clone()
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                continue;
             };
-            latest_buf = Some(fresh.clone());
-            fresh
-        } else if let Some(latest) = &latest_buf {
-            latest.clone()
-        } else {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            continue;
-        };
 
-        // Runs for the whole recording, not only until the first lit frame:
-        // the black region this looks for sits next to player chrome that
-        // lights up immediately.
-        protected_watch.observe(&buf);
+            // Runs for the whole recording, not only until the first lit frame:
+            // the black region this looks for sits next to player chrome that
+            // lights up immediately.
+            protected_watch.observe(&buf);
 
-        if awaiting_first_content && nearly_blank_bgra(&buf) {
-            blank_frames += 1;
-            if blank_frames >= fps * 3 {
-                bail!(
+            if awaiting_first_content && nearly_blank_bgra(&buf) {
+                blank_frames += 1;
+                if blank_frames >= fps * 3 {
+                    blank_only = true;
+                    bail!(
                     "The selected window returned only blank frames for three seconds. Windows does not hand protected video (Netflix and other DRM players) to any screen recorder, whether you record the window or a region. For other apps that draw through a hardware overlay, recording a region of the monitor may work."
                 );
+                }
+            } else {
+                blank_frames = 0;
+                awaiting_first_content = false;
             }
-        } else {
-            blank_frames = 0;
-            awaiting_first_content = false;
-        }
 
-        // Encode.
-        unsafe {
-            let media_buf = MFCreateMemoryBuffer(buf.len() as u32)?;
-            let mut ptr = std::ptr::null_mut();
-            media_buf.Lock(&mut ptr, None, None)?;
-            std::ptr::copy_nonoverlapping(buf.as_ptr(), ptr, buf.len());
-            media_buf.Unlock()?;
-            media_buf.SetCurrentLength(buf.len() as u32)?;
-
-            let sample = MFCreateSample()?;
-            sample.AddBuffer(&media_buf)?;
-            sample.SetSampleTime(sample_ts)?;
-            sample.SetSampleDuration(frame_interval)?;
-            writer.WriteSample(stream, &sample)?;
-        }
-
-        let n = progress.frames.fetch_add(1, Ordering::Relaxed);
-        last_slot = Some(slot);
-
-        // Mux pending audio, then top up with silence to the video clock.
-        if let (Some(rx), Some(fmt), Some(astream)) =
-            (audio_rx.as_ref(), audio_fmt.as_ref(), audio_stream)
-        {
+            // Encode.
             unsafe {
-                while let Ok(chunk) = rx.try_recv() {
-                    if chunk.samples.is_empty() {
-                        continue;
-                    }
-                    let converted = match resampler.as_mut() {
-                        Some(r) => r.process(&chunk.samples),
-                        None => chunk.samples,
-                    };
-                    if converted.is_empty() {
-                        continue;
-                    }
-                    audio_cursor += write_pcm(
-                        &writer,
-                        astream,
-                        &converted,
-                        fmt.rate,
-                        fmt.channels,
-                        audio_cursor,
-                    )?;
-                }
-                while audio_cursor < sample_ts - 600_000 {
-                    // 20ms of silence.
-                    let frames = fmt.rate as usize / 50;
-                    let silence = vec![0f32; frames * fmt.channels as usize];
-                    audio_cursor += write_pcm(
-                        &writer,
-                        astream,
-                        &silence,
-                        fmt.rate,
-                        fmt.channels,
-                        audio_cursor,
-                    )?;
-                }
-            }
-        }
+                let media_buf = MFCreateMemoryBuffer(buf.len() as u32)?;
+                let mut ptr = std::ptr::null_mut();
+                media_buf.Lock(&mut ptr, None, None)?;
+                std::ptr::copy_nonoverlapping(buf.as_ptr(), ptr, buf.len());
+                media_buf.Unlock()?;
+                media_buf.SetCurrentLength(buf.len() as u32)?;
 
-        if want_gif && n.is_multiple_of(gif_every) && gif_frames.len() < GIF_MAX_FRAMES {
-            let scale = (GIF_MAX_WIDTH as f32 / out_w as f32).min(1.0);
-            let (gw, gh) = (
-                ((out_w as f32 * scale) as u32).max(2) & !1,
-                ((out_h as f32 * scale) as u32).max(2) & !1,
-            );
-            let mut rgba = Vec::with_capacity((gw * gh * 4) as usize);
-            for y in 0..gh {
-                let sy = (y as f32 / scale) as u32;
-                for x in 0..gw {
-                    let sx = (x as f32 / scale) as u32;
-                    let i =
-                        (sy.min(out_h - 1) as usize * row_bytes) + (sx.min(out_w - 1) as usize * 4);
-                    rgba.extend_from_slice(&[buf[i + 2], buf[i + 1], buf[i], 255]);
+                let sample = MFCreateSample()?;
+                sample.AddBuffer(&media_buf)?;
+                sample.SetSampleTime(sample_ts)?;
+                sample.SetSampleDuration(frame_interval)?;
+                writer.WriteSample(stream, &sample)?;
+            }
+
+            let n = progress.frames.fetch_add(1, Ordering::Relaxed);
+            last_slot = Some(slot);
+
+            // Mux pending audio, then top up with silence to the video clock.
+            if let (Some(rx), Some(fmt), Some(astream)) =
+                (audio_rx.as_ref(), audio_fmt.as_ref(), audio_stream)
+            {
+                unsafe {
+                    while let Ok(chunk) = rx.try_recv() {
+                        if chunk.samples.is_empty() {
+                            continue;
+                        }
+                        let converted = match resampler.as_mut() {
+                            Some(r) => r.process(&chunk.samples),
+                            None => chunk.samples,
+                        };
+                        if converted.is_empty() {
+                            continue;
+                        }
+                        audio_cursor += write_pcm(
+                            &writer,
+                            astream,
+                            &converted,
+                            fmt.rate,
+                            fmt.channels,
+                            audio_cursor,
+                        )?;
+                    }
+                    while audio_cursor < sample_ts - 600_000 {
+                        // 20ms of silence.
+                        let frames = fmt.rate as usize / 50;
+                        let silence = vec![0f32; frames * fmt.channels as usize];
+                        audio_cursor += write_pcm(
+                            &writer,
+                            astream,
+                            &silence,
+                            fmt.rate,
+                            fmt.channels,
+                            audio_cursor,
+                        )?;
+                    }
                 }
             }
-            gif_frames.push((rgba, gw, gh));
+
+            if want_gif && n.is_multiple_of(gif_every) && gif_frames.len() < GIF_MAX_FRAMES {
+                let scale = (GIF_MAX_WIDTH as f32 / out_w as f32).min(1.0);
+                let (gw, gh) = (
+                    ((out_w as f32 * scale) as u32).max(2) & !1,
+                    ((out_h as f32 * scale) as u32).max(2) & !1,
+                );
+                let mut rgba = Vec::with_capacity((gw * gh * 4) as usize);
+                for y in 0..gh {
+                    let sy = (y as f32 / scale) as u32;
+                    for x in 0..gw {
+                        let sx = (x as f32 / scale) as u32;
+                        let i = (sy.min(out_h - 1) as usize * row_bytes)
+                            + (sx.min(out_w - 1) as usize * 4);
+                        rgba.extend_from_slice(&[buf[i + 2], buf[i + 1], buf[i], 255]);
+                    }
+                }
+                gif_frames.push((rgba, gw, gh));
+            }
         }
-    }
+        Ok(())
+    })();
+
+    let frames_written = progress.frames.load(Ordering::Relaxed);
+    let capture_error = match loop_result {
+        Ok(()) => None,
+        Err(error) => match capture_failure_outcome(frames_written, blank_only) {
+            CaptureFailure::Discard => return Err(error),
+            CaptureFailure::Salvage => {
+                // The recording is over: let the controls close while the
+                // file is finalized, exactly as when the user presses Stop.
+                progress.stop.store(true, Ordering::Relaxed);
+                eprintln!(
+                    "capture failed after {frames_written} frames ({error:#}); finalizing what was recorded"
+                );
+                Some(error)
+            }
+        },
+    };
 
     // The resampler always holds the last frame back as interpolation
     // context for a chunk that will never arrive now (SBS-595); flush it so
@@ -716,7 +769,7 @@ fn capture_loop(
                 // The returned duration has nothing left to advance:
                 // Finalize() runs right after this, so audio_cursor's last
                 // real use was the loop above.
-                unsafe {
+                let flushed = unsafe {
                     write_pcm(
                         &writer,
                         astream,
@@ -724,15 +777,29 @@ fn capture_loop(
                         fmt.rate,
                         fmt.channels,
                         audio_cursor,
-                    )?;
+                    )
+                };
+                // After a capture failure the last few milliseconds of audio
+                // are not worth losing the video over.
+                if capture_error.is_none() {
+                    flushed?;
                 }
             }
         }
     }
 
-    unsafe { writer.Finalize().context("finalize mp4")? };
+    if let Err(finalize_error) = unsafe { writer.Finalize() } {
+        // Could not be finalized either: report what went wrong first.
+        return Err(match capture_error {
+            Some(error) => error,
+            None => anyhow::Error::from(finalize_error).context("finalize mp4"),
+        });
+    }
     let _ = session.Close();
     let _ = pool.Close();
+    if capture_error.is_some() {
+        progress.ended_early.store(true, Ordering::Relaxed);
+    }
 
     if progress.frames.load(Ordering::Relaxed) == 0 {
         bail!("no frames captured");
@@ -1115,6 +1182,7 @@ pub fn session(target: Target, want_gif: bool) -> Result<()> {
         started: std::time::Instant::now(),
         error: Mutex::new(None),
         protected_content: AtomicBool::new(false),
+        ended_early: AtomicBool::new(false),
     });
 
     // The freeze-frame selector owned foreground while the target was
@@ -1258,6 +1326,14 @@ pub fn session(target: Target, want_gif: bool) -> Result<()> {
         crate::diagnostics::log("recording captured a protected or overlay video region");
         notices.push("protected video not captured");
     }
+    // The capture failed partway and the frames up to then were kept. Say
+    // so, or a recording shorter than expected looks like a bug in playback.
+    if progress.ended_early.load(Ordering::Relaxed) {
+        crate::diagnostics::log(&format!(
+            "recording ended early after a capture error; kept frames={frames}"
+        ));
+        notices.push("ended early after a capture error");
+    }
     match crate::output::file_to_clipboard(&mp4) {
         Ok(()) => {}
         Err(error) => {
@@ -1284,6 +1360,29 @@ mod tests {
         assert_eq!(sanitize_fps(144), 30);
         assert_eq!(gif_every(30), 3);
         assert_eq!(gif_every(60), 6);
+    }
+
+    #[test]
+    fn a_capture_error_mid_recording_keeps_the_frames_already_written() {
+        // A GPU reset ten minutes in used to delete all ten minutes.
+        assert_eq!(capture_failure_outcome(1, false), CaptureFailure::Salvage);
+        assert_eq!(
+            capture_failure_outcome(18_000, false),
+            CaptureFailure::Salvage
+        );
+    }
+
+    #[test]
+    fn a_capture_that_never_wrote_a_frame_has_nothing_to_keep() {
+        assert_eq!(capture_failure_outcome(0, false), CaptureFailure::Discard);
+    }
+
+    #[test]
+    fn a_window_that_only_showed_black_is_still_an_error_not_a_recording() {
+        // Three seconds of black from a protected player were encoded before
+        // the recorder gave up. Those frames are the failure, not footage.
+        assert_eq!(capture_failure_outcome(90, true), CaptureFailure::Discard);
+        assert_eq!(capture_failure_outcome(0, true), CaptureFailure::Discard);
     }
 
     #[test]
@@ -1316,6 +1415,7 @@ mod tests {
             started: std::time::Instant::now(),
             error: Mutex::new(None),
             protected_content: AtomicBool::new(false),
+            ended_early: AtomicBool::new(false),
         }
     }
 

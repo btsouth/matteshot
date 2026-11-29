@@ -79,8 +79,8 @@ Matteshot refuses a link that points anywhere other than your configured host, n
 |---|---|---|---|
 | `POST` | `/v1/share` | `Authorization: Bearer <token>` | multipart form with one `file` field (`image/png` or `video/mp4`); answers `{"url": "https://<host>/s/<id>"}` |
 | `DELETE` | `/v1/share/<id>` | `Authorization: Bearer <token>` | `{"deleted": true}` |
-| `GET` | `/s/<id>` | none | preview page |
-| `GET` | `/s/<id>/raw` | none | the original file |
+| `GET` | `/s/<id>` | none | preview page, with Open Graph tags so chat apps can show a preview |
+| `GET` | `/s/<id>/raw` | none | the original file, named `matteshot-<id>.png` or `.mp4`; a single `Range` gets a 206 so video can seek and play in Safari |
 | `GET` | `/health` | none | whether storage and uploads are configured |
 
 Errors are JSON `{"error": "..."}` with 400 for a malformed upload, 401 for a missing or unknown token, 413 for a file that is too large, 415 for a type or header that does not match, 429 when rate limited, and 503 when storage or tokens are not configured.

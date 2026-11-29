@@ -31,13 +31,50 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_HOTKEY, WM_USER};
 
-const MARGIN: i32 = 16;
-const GAP: i32 = 12;
-const THUMB_H: i32 = 168;
-const LABEL_H: i32 = 22;
-const HINT_H: i32 = 20;
-/// Gap between the strip and the bottom of the work area.
-const BOTTOM_INSET: i32 = 28;
+/// Strip measurements in device pixels for one monitor scale.
+///
+/// The process is per-monitor DPI aware, so Windows scales nothing for it.
+/// As raw pixels the thumbnails, labels and hint line were half their
+/// intended size on a 200% display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Metrics {
+    margin: i32,
+    gap: i32,
+    thumb_h: i32,
+    label_h: i32,
+    hint_h: i32,
+    /// Gap between the strip and the bottom of the work area.
+    bottom_inset: i32,
+    /// Space between the hint line and the strip's bottom edge.
+    hint_pad: i32,
+    /// Room kept clear of the work area's edges.
+    edge: i32,
+    /// Hover outline: distance from the thumb and thickness.
+    outline_offset: i32,
+    outline: i32,
+    font_px: i32,
+    font_small_px: i32,
+    corner: i32,
+}
+
+fn metrics(scale: f32) -> Metrics {
+    let sc = |value: i32| crate::dpi::px(value, scale);
+    Metrics {
+        margin: sc(16),
+        gap: sc(12),
+        thumb_h: sc(168),
+        label_h: sc(22),
+        hint_h: sc(20),
+        bottom_inset: sc(28),
+        hint_pad: sc(4),
+        edge: sc(8),
+        outline_offset: sc(3),
+        outline: sc(2),
+        font_px: sc(14),
+        font_small_px: sc(12),
+        corner: sc(16),
+    }
+}
 /// Above this mean aspect a side-by-side strip cannot stay legible (a taskbar
 /// grab is ~20:1), so the variants stack instead.
 const STACK_ASPECT: f32 = 3.0;
@@ -205,13 +242,13 @@ struct Layout {
 /// The result never exceeds the work area — a wide capture like the taskbar
 /// used to compute a strip several monitors long and spill off screen. Wide
 /// content stacks into rows instead, where each variant gets the full width.
-fn layout(aspects: &[f32], work_w: i32, work_h: i32) -> Layout {
+fn layout(aspects: &[f32], work_w: i32, work_h: i32, m: &Metrics) -> Layout {
     let n = aspects.len() as i32;
     if n == 0 {
         return Layout {
             cells: Vec::new(),
-            width: MARGIN * 2,
-            height: MARGIN * 2,
+            width: m.margin * 2,
+            height: m.margin * 2,
         };
     }
     // Sanitize: a degenerate preview must not poison the whole layout.
@@ -228,16 +265,20 @@ fn layout(aspects: &[f32], work_w: i32, work_h: i32) -> Layout {
     let sum_aspect: f32 = aspects.iter().sum();
     let max_aspect = aspects.iter().cloned().fold(0.01f32, f32::max);
 
-    let chrome_h = MARGIN * 2 + HINT_H + 8 + BOTTOM_INSET;
+    let chrome_h = m.margin * 2 + m.hint_h + m.edge + m.bottom_inset;
     let stacked = n > 1 && sum_aspect / n as f32 > STACK_ASPECT;
 
     // Fit against both axes. Whatever height falls out is the height: a floor
     // here would be a constraint violation, not a nicer picture.
     let cells: Vec<Cell> = if stacked {
-        let avail_w = (work_w - MARGIN * 2 - 24).max(80) as f32;
-        let avail_h = (work_h - chrome_h - GAP * (n - 1)).max(n * 8);
-        let row_h = (avail_h / n - LABEL_H).max(4);
-        let thumb_h = THUMB_H.min((avail_w / max_aspect) as i32).min(row_h).max(1);
+        let avail_w = (work_w - m.margin * 2 - m.edge * 3).max(80) as f32;
+        let avail_h = (work_h - chrome_h - m.gap * (n - 1)).max(n * 8);
+        let row_h = (avail_h / n - m.label_h).max(4);
+        let thumb_h = m
+            .thumb_h
+            .min((avail_w / max_aspect) as i32)
+            .min(row_h)
+            .max(1);
         let widest = aspects
             .iter()
             .map(|a| (a * thumb_h as f32) as i32)
@@ -248,8 +289,8 @@ fn layout(aspects: &[f32], work_w: i32, work_h: i32) -> Layout {
             .map(|(i, a)| {
                 let w = ((a * thumb_h as f32) as i32).max(1);
                 Cell {
-                    x: MARGIN + (widest - w) / 2,
-                    y: MARGIN + i as i32 * (thumb_h + LABEL_H + GAP),
+                    x: m.margin + (widest - w) / 2,
+                    y: m.margin + i as i32 * (thumb_h + m.label_h + m.gap),
                     w,
                     h: thumb_h,
                 }
@@ -257,39 +298,42 @@ fn layout(aspects: &[f32], work_w: i32, work_h: i32) -> Layout {
             .collect();
         cells
     } else {
-        let avail_w = (work_w - MARGIN * 2 - GAP * (n - 1) - 24).max(80) as f32;
-        let avail_h = (work_h - chrome_h - LABEL_H).max(4);
-        let thumb_h = THUMB_H
+        let avail_w = (work_w - m.margin * 2 - m.gap * (n - 1) - m.edge * 3).max(80) as f32;
+        let avail_h = (work_h - chrome_h - m.label_h).max(4);
+        let thumb_h = m
+            .thumb_h
             .min((avail_w / sum_aspect) as i32)
             .min(avail_h)
             .max(1);
-        let mut x = MARGIN;
+        let mut x = m.margin;
         let cells = aspects
             .iter()
             .map(|a| {
                 let w = ((a * thumb_h as f32) as i32).max(1);
                 let cell = Cell {
                     x,
-                    y: MARGIN,
+                    y: m.margin,
                     w,
                     h: thumb_h,
                 };
-                x += w + GAP;
+                x += w + m.gap;
                 cell
             })
             .collect();
         cells
     };
 
-    let right = cells.iter().map(|c| c.x + c.w).max().unwrap_or(MARGIN);
-    let bottom = cells.iter().map(|c| c.y + c.h).max().unwrap_or(MARGIN);
+    let right = cells.iter().map(|c| c.x + c.w).max().unwrap_or(m.margin);
+    let bottom = cells.iter().map(|c| c.y + c.h).max().unwrap_or(m.margin);
 
     // Belt and braces: whatever the arithmetic above produced, the window is
     // never allowed off the monitor it was asked to appear on.
     Layout {
         cells,
-        width: (right + MARGIN).min(work_w - 16).max(120),
-        height: (bottom + LABEL_H + HINT_H + 8).min(work_h - 16).max(80),
+        width: (right + m.margin).min(work_w - m.edge * 2).max(120),
+        height: (bottom + m.label_h + m.hint_h + m.edge)
+            .min(work_h - m.edge * 2)
+            .max(80),
     }
 }
 
@@ -302,6 +346,7 @@ struct State {
     font_small: HFONT,
     width: i32,
     height: i32,
+    metrics: Metrics,
     /// True while a nested reshoot overlay is running — suppresses the
     /// cancel-on-focus-loss behavior.
     suspended: bool,
@@ -351,7 +396,7 @@ unsafe fn state_of(hwnd: HWND) -> Option<&'static mut State> {
 
 fn hit_test(state: &State, mx: i32, my: i32) -> i32 {
     for (i, t) in state.thumbs.iter().enumerate() {
-        if mx >= t.x && mx < t.x + t.w && my >= t.y && my < t.y + t.h + LABEL_H {
+        if mx >= t.x && mx < t.x + t.w && my >= t.y && my < t.y + t.h + state.metrics.label_h {
             return i as i32;
         }
     }
@@ -405,28 +450,29 @@ unsafe fn paint(hdc: HDC, state: &State) {
         let hovered = i as i32 == state.hover;
         if hovered {
             let accent = CreateSolidBrush(state.theme.accent);
-            let (x0, y0, x1, y1) = (t.x - 3, t.y - 3, t.x + t.w + 3, t.y + t.h + 3);
+            let (off, line) = (state.metrics.outline_offset, state.metrics.outline);
+            let (x0, y0, x1, y1) = (t.x - off, t.y - off, t.x + t.w + off, t.y + t.h + off);
             for r in [
                 RECT {
                     left: x0,
                     top: y0,
                     right: x1,
-                    bottom: y0 + 2,
+                    bottom: y0 + line,
                 },
                 RECT {
                     left: x0,
-                    top: y1 - 2,
+                    top: y1 - line,
                     right: x1,
                     bottom: y1,
                 },
                 RECT {
                     left: x0,
                     top: y0,
-                    right: x0 + 2,
+                    right: x0 + line,
                     bottom: y1,
                 },
                 RECT {
-                    left: x1 - 2,
+                    left: x1 - line,
                     top: y0,
                     right: x1,
                     bottom: y1,
@@ -448,9 +494,9 @@ unsafe fn paint(hdc: HDC, state: &State) {
         );
         let mut label_rect = RECT {
             left: t.x,
-            top: t.y + t.h + 2,
+            top: t.y + t.h + state.metrics.outline,
             right: t.x + t.w,
-            bottom: t.y + t.h + LABEL_H,
+            bottom: t.y + t.h + state.metrics.label_h,
         };
         let mut label = t.label.clone();
         DrawTextW(
@@ -467,9 +513,9 @@ unsafe fn paint(hdc: HDC, state: &State) {
     let mut hint = wide(&picker_hint(state.auto_copy.get(), state.can_share));
     let mut hint_rect = RECT {
         left: 0,
-        top: state.height - HINT_H - 4,
+        top: state.height - state.metrics.hint_h - state.metrics.hint_pad,
         right: state.width,
-        bottom: state.height - 4,
+        bottom: state.height - state.metrics.hint_pad,
     };
     DrawTextW(
         hdc,
@@ -664,7 +710,8 @@ pub fn pick(
         .iter()
         .map(|p| p.width() as f32 / p.height().max(1) as f32)
         .collect();
-    let plan = layout(&aspects, work_w, work_h);
+    let metrics = metrics(crate::dpi::scale_for_monitor(monitor));
+    let plan = layout(&aspects, work_w, work_h, &metrics);
 
     let mut thumbs = Vec::new();
     for (i, p) in previews.iter().enumerate() {
@@ -687,12 +734,18 @@ pub fn pick(
     let (total_w, total_h) = (plan.width, plan.height);
 
     let win_x = (mi.rcWork.left + (work_w - total_w) / 2).clamp(
-        mi.rcWork.left + 8,
-        (mi.rcWork.right - total_w - 8).max(mi.rcWork.left + 8),
+        mi.rcWork.left + metrics.edge,
+        (mi.rcWork.right - total_w - metrics.edge).max(mi.rcWork.left + metrics.edge),
     );
-    let win_y = (mi.rcWork.top + work_h - total_h - BOTTOM_INSET).max(mi.rcWork.top + 8);
+    let win_y =
+        (mi.rcWork.top + work_h - total_h - metrics.bottom_inset).max(mi.rcWork.top + metrics.edge);
 
-    let (font, font_small) = unsafe { (make_font(-14), make_font(-12)) };
+    let (font, font_small) = unsafe {
+        (
+            make_font(-metrics.font_px),
+            make_font(-metrics.font_small_px),
+        )
+    };
     let mut state = Box::new(State {
         thumbs,
         hover: (initial.min(previews.len().saturating_sub(1))) as i32,
@@ -702,6 +755,7 @@ pub fn pick(
         font_small,
         width: total_w,
         height: total_h,
+        metrics,
         suspended: false,
         theme: crate::theme::current(),
         can_share: crate::share::available(),
@@ -746,7 +800,7 @@ pub fn pick(
             state.painted_hint = status;
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
-        let region = CreateRoundRectRgn(0, 0, total_w, total_h, 16, 16);
+        let region = CreateRoundRectRgn(0, 0, total_w, total_h, metrics.corner, metrics.corner);
         SetWindowRgn(hwnd, Some(region), true);
         let _ = SetForegroundWindow(hwnd);
 
@@ -772,8 +826,8 @@ pub fn pick(
 #[cfg(test)]
 mod tests {
     use super::{
-        key_action, layout, picker_hint, should_cancel_on_deactivate, AutoCopyHint,
-        AutoCopyHintSlot, KeyAction, COPIED_MARK, THUMB_H,
+        key_action, layout, metrics, picker_hint, should_cancel_on_deactivate, AutoCopyHint,
+        AutoCopyHintSlot, KeyAction, COPIED_MARK,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT};
 
@@ -831,7 +885,7 @@ mod tests {
 
     /// Every cell inside the window, and the window inside the work area.
     fn assert_contained(aspects: &[f32], work_w: i32, work_h: i32) {
-        let plan = layout(aspects, work_w, work_h);
+        let plan = layout(aspects, work_w, work_h, &metrics(1.0));
         assert_eq!(plan.cells.len(), aspects.len());
         assert!(
             plan.width <= work_w && plan.height <= work_h,
@@ -858,7 +912,7 @@ mod tests {
         assert_contained(&[20.0; 7], 2560, 1392);
         assert_contained(&[20.0; 7], 1280, 680);
         // Stacked rows, so each variant is wider than the old strip allowed.
-        let plan = layout(&[20.0; 7], 2560, 1392);
+        let plan = layout(&[20.0; 7], 2560, 1392, &metrics(1.0));
         assert!(plan.cells[0].w > 1000, "stacked rows should use the width");
         assert!(plan.cells[1].y > plan.cells[0].y, "variants should stack");
     }
@@ -880,10 +934,38 @@ mod tests {
 
     #[test]
     fn ordinary_captures_keep_the_horizontal_strip() {
-        let plan = layout(&[1.6; 7], 2560, 1392);
+        let plan = layout(&[1.6; 7], 2560, 1392, &metrics(1.0));
         assert!(plan.cells.iter().all(|c| c.y == plan.cells[0].y), "one row");
-        assert_eq!(plan.cells[0].h, THUMB_H, "and full-size thumbs");
+        assert_eq!(plan.cells[0].h, 168, "and full-size thumbs");
         assert!(plan.cells[1].x > plan.cells[0].x);
+    }
+
+    #[test]
+    fn the_strip_grows_with_the_monitor_scale() {
+        // Per-monitor DPI aware means nothing scales this for us. On a 200%
+        // display the same capture gets thumbnails twice as tall, with the
+        // margins, labels and hint line to match.
+        let (base, double) = (metrics(1.0), metrics(2.0));
+        assert_eq!((base.thumb_h, base.label_h, base.hint_h), (168, 22, 20));
+        assert_eq!((base.font_px, base.font_small_px), (14, 12));
+        assert_eq!(
+            (double.thumb_h, double.label_h, double.hint_h),
+            (336, 44, 40)
+        );
+        assert_eq!((double.font_px, double.font_small_px), (28, 24));
+        assert_eq!(double.margin, base.margin * 2);
+        assert_eq!(double.gap, base.gap * 2);
+        assert_eq!(double.bottom_inset, base.bottom_inset * 2);
+
+        // A 5K panel at 200% has the same room in design units as 2560x1440
+        // at 100%, so the strip lays out the same way at twice the size.
+        let small = layout(&[1.6; 7], 2560, 1392, &base);
+        let large = layout(&[1.6; 7], 5120, 2784, &double);
+        assert_eq!(small.cells[0].h, 168);
+        assert_eq!(large.cells[0].h, 336);
+        assert_eq!(large.cells[0].x, small.cells[0].x * 2);
+        assert!((large.width - small.width * 2).abs() <= 7 * 2);
+        assert!(large.width <= 5120 && large.height <= 2784);
     }
 
     #[test]

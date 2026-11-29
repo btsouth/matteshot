@@ -63,6 +63,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::config::Config;
+use crate::diagnostics::without_paths;
 use crate::picker::PickAction;
 
 const HOTKEY_ID: i32 = 1;
@@ -130,12 +131,38 @@ fn request_graceful_shutdown() -> Result<()> {
 enum Source {
     /// Capture `hwnd` via WGC (with monitor-crop fallback). When `frozen` is
     /// set (overlay window pick), any live-capture failure uses those pixels
-    /// instead of erroring out.
+    /// instead of erroring out, and a `delayed` pick uses them outright.
     Window {
         hwnd: HWND,
         frozen: Option<RgbaImage>,
+        delayed: bool,
     },
     Image(RgbaImage),
+}
+
+/// Where a window pick's pixels come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowPixels {
+    /// The freeze-frame crop, exactly as it was on screen.
+    Frozen,
+    /// A fresh frame of the window, with the freeze-frame crop as fallback.
+    LiveThenFrozen,
+    /// A fresh frame of the window; there is no freeze to fall back on.
+    Live,
+}
+
+/// Decide between the frozen crop and a live capture for a window pick.
+///
+/// A delayed capture exists to catch menus, tooltips and dropdowns. Those are
+/// separate popup windows that close as soon as the overlay takes the
+/// foreground, so a live frame of the window underneath never contains them.
+/// The freeze taken when the countdown ended is the capture.
+fn window_pixels(has_frozen: bool, delayed: bool) -> WindowPixels {
+    match (has_frozen, delayed) {
+        (true, true) => WindowPixels::Frozen,
+        (true, false) => WindowPixels::LiveThenFrozen,
+        (false, _) => WindowPixels::Live,
+    }
 }
 
 /// Run a message loop until `open` reports the window is gone. Only for the
@@ -173,9 +200,20 @@ fn error_box(text: &str) {
     }
 }
 
-fn previews_for(raw: &RgbaImage, styles: &[style::Style]) -> Vec<RgbaImage> {
+/// Longest edge of the picker previews for a monitor scale.
+///
+/// The picker's thumbnails grow with the monitor's DPI, and previews composed
+/// for 100% would be stretched soft to fill them. Capped at twice the base
+/// size: previews are composed before the picker can open, so the cost is
+/// time between the capture and the strip appearing.
+fn preview_max_for(monitor_scale: f32) -> u32 {
+    (PREVIEW_MAX as f32 * monitor_scale.clamp(1.0, 2.0)).round() as u32
+}
+
+fn previews_for(raw: &RgbaImage, styles: &[style::Style], monitor: HMONITOR) -> Vec<RgbaImage> {
     let (w, h) = (raw.width(), raw.height());
-    let scale = (PREVIEW_MAX as f32 / w.max(h) as f32).min(1.0);
+    let preview_max = preview_max_for(dpi::scale_for_monitor(monitor));
+    let scale = (preview_max as f32 / w.max(h) as f32).min(1.0);
     let small = if scale < 1.0 {
         image::imageops::resize(
             raw,
@@ -205,7 +243,11 @@ fn shoot(source: Source, monitor: HMONITOR, pick_override: Option<usize>) -> Res
     // Names the editor tab, so it is taken before the pixels are.
     let mut capture_title;
     let raw = match source {
-        Source::Window { hwnd, frozen } => {
+        Source::Window {
+            hwnd,
+            frozen,
+            delayed,
+        } => {
             capture_title = window::title_of(hwnd);
             eprintln!("capturing: {capture_title}");
             // Overlay picks carry the freeze-frame crop of what the user
@@ -215,16 +257,22 @@ fn shoot(source: Source, monitor: HMONITOR, pick_override: Option<usize>) -> Res
             // since moved or dismissed (Ceiling's hover flyout hides when the
             // pointer leaves the widget) the monitor crop would "succeed" by
             // capturing whatever is behind it. The frozen crop is always what
-            // the user actually saw.
-            match frozen {
-                Some(frozen_img) => match capture::capture_window_wgc(hwnd) {
-                    Ok(img) => img,
-                    Err(e) => {
-                        eprintln!("live window capture failed ({e:#}); using freeze-frame crop");
-                        frozen_img
+            // the user actually saw, and after a delay it is the only frame
+            // that still holds the menu the delay was for.
+            match (window_pixels(frozen.is_some(), delayed), frozen) {
+                (WindowPixels::Frozen, Some(frozen_img)) => frozen_img,
+                (WindowPixels::LiveThenFrozen, Some(frozen_img)) => {
+                    match capture::capture_window_wgc(hwnd) {
+                        Ok(img) => img,
+                        Err(e) => {
+                            eprintln!(
+                                "live window capture failed ({e:#}); using freeze-frame crop"
+                            );
+                            frozen_img
+                        }
                     }
-                },
-                None => capture::capture_window(hwnd).context("capture failed")?,
+                }
+                _ => capture::capture_window(hwnd).context("capture failed")?,
             }
         }
         Source::Image(img) => {
@@ -306,7 +354,7 @@ fn shoot(source: Source, monitor: HMONITOR, pick_override: Option<usize>) -> Res
                 });
                 auto_worker = Some(worker);
             }
-            let previews = previews_for(&raw, &styles);
+            let previews = previews_for(&raw, &styles, monitor);
             picker::pick(&previews, &names, monitor, cfg.last_style, auto_copy_hint)?
         }
     };
@@ -402,10 +450,15 @@ fn shoot(source: Source, monitor: HMONITOR, pick_override: Option<usize>) -> Res
             }
             eprintln!("reshoot: replacing the pending capture");
             return match sel {
-                overlay::Selection::Window { hwnd, frozen } => shoot(
+                overlay::Selection::Window {
+                    hwnd,
+                    frozen,
+                    delayed,
+                } => shoot(
                     Source::Window {
                         hwnd,
                         frozen: Some(frozen),
+                        delayed,
                     },
                     mon,
                     None,
@@ -538,12 +591,20 @@ fn shoot_overlay_from(start_delayed: bool) -> Result<()> {
 /// above consumes it.
 fn dispatch_selection(selection: Option<(overlay::Selection, HMONITOR)>) -> Result<()> {
     match selection {
-        Some((overlay::Selection::Window { hwnd, frozen }, mon)) => note_failure(
+        Some((
+            overlay::Selection::Window {
+                hwnd,
+                frozen,
+                delayed,
+            },
+            mon,
+        )) => note_failure(
             "capture",
             shoot(
                 Source::Window {
                     hwnd,
                     frozen: Some(frozen),
+                    delayed,
                 },
                 mon,
                 None,
@@ -599,6 +660,7 @@ fn shoot_active_window(fg: HWND) -> Result<()> {
             Source::Window {
                 hwnd: fg,
                 frozen: None,
+                delayed: false,
             },
             mon,
             None,
@@ -1262,6 +1324,7 @@ fn main() -> Result<()> {
                     Source::Window {
                         hwnd,
                         frozen: None,
+                        delayed: false,
                     },
                     mon,
                     pick_override,
@@ -2099,78 +2162,6 @@ fn startup_failure_message(error: &anyhow::Error) -> String {
     format!("{advice}\n\nDetail: {detail}\n\nThe diagnostics log has more (Settings > Diagnostics, or %LOCALAPPDATA%\\Matteshot\\matteshot.log).")
 }
 
-/// Drop anything shaped like a local file system path — a drive-letter path,
-/// a UNC path — so a folder or user name never rides along in text that is
-/// pasted into support mail or replayed into the shared support report.
-/// Windows paths contain spaces ("C:\\Users\\John Doe\\…", "Program Files"),
-/// so a space ends the path only when none of the next few words carries
-/// another separator; over-scrubbing a word is fine, leaking a name is not.
-fn without_paths(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let word_start = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-        let drive = word_start
-            && i + 2 < bytes.len()
-            && bytes[i].is_ascii_alphabetic()
-            && bytes[i + 1] == b':'
-            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/');
-        let unc = word_start && bytes[i..].starts_with(b"\\\\");
-        if drive || unc {
-            out.push_str("<path>");
-            i += if drive { 3 } else { 2 };
-            loop {
-                match bytes.get(i) {
-                    None | Some(b'"' | b'\'' | b',' | b';' | b'\n' | b'\r') => break,
-                    // "x.txt: Access is denied" ends the path; the drive colon
-                    // inside an extended path ("\\\\?\\C:\\Users\\…") does not.
-                    Some(b':') if !separator_follows(bytes, i + 1) => break,
-                    Some(b' ') if !path_continues_after_space(&bytes[i + 1..]) => break,
-                    Some(_) => i += 1,
-                }
-            }
-            continue;
-        }
-        // Advance one whole char, not one byte, so multibyte text survives.
-        let ch = text[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// After a space inside a suspected path: does one of the next three words
-/// (before any hard delimiter) carry a separator? "John Doe\\AppData" and
-/// "Program Files (x86)\\Matteshot" continue; "shot.png was not found" stops.
-fn separator_follows(bytes: &[u8], at: usize) -> bool {
-    matches!(bytes.get(at), Some(b'\\' | b'/'))
-}
-
-fn path_continues_after_space(rest: &[u8]) -> bool {
-    let mut words = 0;
-    let mut in_word = false;
-    for &byte in rest {
-        match byte {
-            // A colon here is either punctuation or the drive of a *new*
-            // path ("… c.txt to D:\\…"); either way this one is over.
-            b'"' | b'\'' | b',' | b';' | b':' | b'\n' | b'\r' => return false,
-            b' ' => {
-                if in_word {
-                    words += 1;
-                    in_word = false;
-                    if words == 3 {
-                        return false;
-                    }
-                }
-            }
-            b'\\' | b'/' => return true,
-            _ => in_word = true,
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod startup_failure_tests {
     use super::{resident_failure_wording, startup_failure_message, without_paths};
@@ -2314,6 +2305,43 @@ mod startup_failure_tests {
             without_paths("open \\\\.\\C:\\Users\\tyler\\x.json: Access is denied."),
             "open <path>: Access is denied."
         );
+    }
+}
+
+#[cfg(test)]
+mod window_pixels_tests {
+    use super::{preview_max_for, window_pixels, WindowPixels, PREVIEW_MAX};
+
+    #[test]
+    fn picker_previews_follow_the_monitor_scale_up_to_double() {
+        assert_eq!(preview_max_for(1.0), PREVIEW_MAX);
+        assert_eq!(preview_max_for(1.5), 720);
+        assert_eq!(preview_max_for(2.0), 960);
+        // Bounded both ways: never smaller than the 100% size, never more
+        // than four times the pixels.
+        assert_eq!(preview_max_for(3.0), 960);
+        assert_eq!(preview_max_for(0.5), PREVIEW_MAX);
+    }
+
+    #[test]
+    fn a_delayed_window_pick_keeps_the_frozen_frame() {
+        // The menu the countdown waited for exists only in the freeze. A
+        // live frame of the window is taken after the overlay closed it.
+        assert_eq!(window_pixels(true, true), WindowPixels::Frozen);
+    }
+
+    #[test]
+    fn an_ordinary_window_pick_prefers_a_live_frame() {
+        // Live WGC gives a clean, unoccluded window; the freeze is only the
+        // fallback for surfaces WGC rejects.
+        assert_eq!(window_pixels(true, false), WindowPixels::LiveThenFrozen);
+    }
+
+    #[test]
+    fn without_a_freeze_the_window_is_captured_live() {
+        // The active-window shortcut and the CLI have no overlay freeze.
+        assert_eq!(window_pixels(false, false), WindowPixels::Live);
+        assert_eq!(window_pixels(false, true), WindowPixels::Live);
     }
 }
 

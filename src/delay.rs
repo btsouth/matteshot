@@ -113,6 +113,26 @@ fn esc_pressed() -> bool {
     unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000 != 0 }
 }
 
+/// Countdown pill measurements in device pixels for one monitor scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PillLayout {
+    w: i32,
+    h: i32,
+    font_px: i32,
+    /// Gap between the top of the work area and the pill.
+    top_offset: i32,
+}
+
+fn pill_layout(scale: f32) -> PillLayout {
+    let sc = |value: i32| crate::dpi::px(value, scale);
+    PillLayout {
+        w: sc(320),
+        h: sc(44),
+        font_px: sc(15),
+        top_offset: sc(40),
+    }
+}
+
 fn label(remaining: u32) -> String {
     if remaining == 1 {
         "Capturing in 1 second\u{2026}  Esc to cancel".into()
@@ -130,13 +150,23 @@ pub fn countdown(seconds: u32) -> Result<bool> {
     let seconds = sanitize(seconds);
     unsafe {
         let theme = crate::theme::current();
-        let (w, h) = (320, 44);
+        // The pill opens on the monitor under the cursor and is measured in
+        // that monitor's scale: the process is per-monitor DPI aware, so raw
+        // pixels would draw it at half size on a 200% display.
+        let mut cursor = windows::Win32::Foundation::POINT::default();
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cursor);
+        let monitor = windows::Win32::Graphics::Gdi::MonitorFromPoint(
+            cursor,
+            windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+        );
+        let layout = pill_layout(crate::dpi::scale_for_monitor(monitor));
+        let (w, h) = (layout.w, layout.h);
         let hinstance = GetModuleHandleW(None)?;
         let mut pill = Box::new(Pill {
             text: label(seconds).encode_utf16().collect(),
             theme,
             font: CreateFontW(
-                -15,
+                -layout.font_px,
                 0,
                 0,
                 0,
@@ -162,19 +192,13 @@ pub fn countdown(seconds: u32) -> Result<bool> {
         };
         RegisterClassW(&class);
 
-        let mut cursor = windows::Win32::Foundation::POINT::default();
-        let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cursor);
-        let monitor = windows::Win32::Graphics::Gdi::MonitorFromPoint(
-            cursor,
-            windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
-        );
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
         let _ = GetMonitorInfoW(monitor, &mut mi);
         let x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - w) / 2;
-        let y = mi.rcWork.top + 40;
+        let y = mi.rcWork.top + layout.top_offset;
 
         // NOACTIVATE is the load-bearing flag: taking focus would dismiss the
         // menu the countdown exists to wait for.
@@ -253,6 +277,32 @@ mod tests {
         for nonsense in [0, 1, 4, 7, 60, u32::MAX] {
             assert_eq!(sanitize(nonsense), DEFAULT_SECONDS, "for {nonsense}");
         }
+    }
+
+    #[test]
+    fn the_pill_scales_with_the_monitor() {
+        assert_eq!(
+            pill_layout(1.0),
+            PillLayout {
+                w: 320,
+                h: 44,
+                font_px: 15,
+                top_offset: 40,
+            }
+        );
+        assert_eq!(
+            pill_layout(2.0),
+            PillLayout {
+                w: 640,
+                h: 88,
+                font_px: 30,
+                top_offset: 80,
+            }
+        );
+        // The text grows with the pill, so the label fits at every scale
+        // exactly as it does at 100%.
+        let mid = pill_layout(1.5);
+        assert_eq!((mid.w, mid.h, mid.font_px), (480, 66, 23));
     }
 
     #[test]

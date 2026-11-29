@@ -17,12 +17,15 @@ use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, HOT_KEY_MODIFIERS, VK_SNAPSHOT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, RegisterHotKey, HOT_KEY_MODIFIERS, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU,
+    VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, MessageBoxW, PeekMessageW, PostMessageW, PostThreadMessageW,
     SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, HWND_BROADCAST, IDYES, KBDLLHOOKSTRUCT,
-    MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MSG, PM_NOREMOVE, WH_KEYBOARD_LL,
-    WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    LLKHF_ALTDOWN, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MSG, PM_NOREMOVE,
+    WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
 use winreg::RegKey;
@@ -47,6 +50,9 @@ static LAST_DOWN_TICK: AtomicU64 = AtomicU64::new(0);
 /// How many presses the staleness check rescued. Surfaced in diagnostics; a
 /// non-zero value means key-ups are being missed on this machine.
 static RECOVERED_PRESSES: AtomicU32 = AtomicU32::new(0);
+/// Tick of the last PrtScn key-down handed to Windows because a modifier was
+/// held. Zero when no such press is open; its key-up goes to Windows too.
+static PASSED_DOWN_TICK: AtomicU64 = AtomicU64::new(0);
 
 /// Auto-repeat arrives as a continuous stream at the system repeat rate, which
 /// tops out around 30 per second. Nobody presses a key twice inside this window
@@ -123,6 +129,68 @@ pub fn owns_key() -> bool {
     HOOK.load(Ordering::SeqCst) != 0 || FALLBACK_REGISTERED.load(Ordering::SeqCst)
 }
 
+/// Modifier keys held when PrtScn went down.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Held {
+    alt: bool,
+    ctrl: bool,
+    win: bool,
+    shift: bool,
+}
+
+impl Held {
+    /// Alt+PrtScn (active window to the clipboard), Win+PrtScn (save the
+    /// screen to Pictures), Win+Alt+PrtScn (Game Bar) and the Ctrl variants
+    /// other tools bind are not Matteshot's key. Shift alone is not a chord
+    /// Windows uses, so it still opens the overlay.
+    fn is_chord(self) -> bool {
+        self.alt || self.ctrl || self.win
+    }
+}
+
+/// Who a PrtScn key-down belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DownOwner {
+    Matteshot,
+    Windows,
+}
+
+/// Decide who gets a PrtScn key-down.
+///
+/// A repeat stays with the press it continues, whatever the modifiers have
+/// done since: releasing Alt while still holding PrtScn must not turn the
+/// rest of an Alt+PrtScn into a Matteshot capture, and pressing Ctrl during a
+/// held bare PrtScn must not leak half a press to Windows.
+/// `millis_since_passed_down` is `None` when no passed-through press is open.
+fn down_owner(
+    held: Held,
+    millis_since_own_down: u64,
+    millis_since_passed_down: Option<u64>,
+) -> DownOwner {
+    if millis_since_passed_down.is_some_and(|millis| millis < REPEAT_WINDOW_MS) {
+        return DownOwner::Windows;
+    }
+    if millis_since_own_down < REPEAT_WINDOW_MS {
+        return DownOwner::Matteshot;
+    }
+    if held.is_chord() {
+        DownOwner::Windows
+    } else {
+        DownOwner::Matteshot
+    }
+}
+
+/// Whether a PrtScn key-up goes to Windows: only when its key-down did.
+/// Windows must see the release of every press it saw begin, and none of the
+/// presses Matteshot kept.
+fn up_goes_to_windows(passed_down_tick: u64) -> bool {
+    passed_down_tick != 0
+}
+
+unsafe fn key_is_down(vk: VIRTUAL_KEY) -> bool {
+    GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000 != 0
+}
+
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let key = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
@@ -132,8 +200,28 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                     // Nothing here may be slow: a hook that overruns
                     // LowLevelHooksTimeout stops being called at all, which is
                     // what causes the missed key-ups this guards against.
-                    DOWNS_SEEN.fetch_add(1, Ordering::SeqCst);
                     let now = GetTickCount64();
+                    let held = Held {
+                        alt: key.flags.0 & LLKHF_ALTDOWN.0 != 0 || key_is_down(VK_MENU),
+                        ctrl: key_is_down(VK_CONTROL),
+                        win: key_is_down(VK_LWIN) || key_is_down(VK_RWIN),
+                        shift: key_is_down(VK_SHIFT),
+                    };
+                    let passed_tick = PASSED_DOWN_TICK.load(Ordering::SeqCst);
+                    let owner = down_owner(
+                        held,
+                        now.saturating_sub(LAST_DOWN_TICK.load(Ordering::SeqCst)),
+                        (passed_tick != 0).then(|| now.saturating_sub(passed_tick)),
+                    );
+                    if owner == DownOwner::Windows {
+                        // Never 0: that value means "no passed press is open".
+                        PASSED_DOWN_TICK.store(now.max(1), Ordering::SeqCst);
+                        LAST_DOWN_TICK.store(0, Ordering::SeqCst);
+                        KEY_DOWN.store(false, Ordering::SeqCst);
+                        return CallNextHookEx(None, code, wparam, lparam);
+                    }
+                    PASSED_DOWN_TICK.store(0, Ordering::SeqCst);
+                    DOWNS_SEEN.fetch_add(1, Ordering::SeqCst);
                     let previous = LAST_DOWN_TICK.swap(now, Ordering::SeqCst);
                     let stale = KEY_DOWN.swap(true, Ordering::SeqCst);
                     if should_fire(now.saturating_sub(previous)) {
@@ -159,6 +247,9 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                     return LRESULT(1);
                 }
                 WM_KEYUP | WM_SYSKEYUP => {
+                    if up_goes_to_windows(PASSED_DOWN_TICK.swap(0, Ordering::SeqCst)) {
+                        return CallNextHookEx(None, code, wparam, lparam);
+                    }
                     UPS_SEEN.fetch_add(1, Ordering::SeqCst);
                     KEY_DOWN.store(false, Ordering::SeqCst);
                     // The press finished, so whatever comes next is a new one.
@@ -434,9 +525,107 @@ pub fn acquire(id: i32, interactive: bool) -> Acquire {
 #[cfg(test)]
 mod tests {
     use super::{
-        remember_on_change, restore_write, should_fire, BindingWrite, StoredBinding,
-        REPEAT_WINDOW_MS,
+        down_owner, remember_on_change, restore_write, should_fire, up_goes_to_windows,
+        BindingWrite, DownOwner, Held, StoredBinding, REPEAT_WINDOW_MS,
     };
+
+    /// A press with nothing before it: the previous own key-down is "boot".
+    const FRESH: u64 = 900_000;
+
+    #[test]
+    fn a_bare_printscreen_is_matteshots() {
+        assert_eq!(
+            down_owner(Held::default(), FRESH, None),
+            DownOwner::Matteshot
+        );
+    }
+
+    #[test]
+    fn windows_keeps_its_own_printscreen_chords() {
+        // Alt+PrtScn copies the active window, Win+PrtScn saves the screen,
+        // Win+Alt+PrtScn is Game Bar. Taking them broke all three.
+        let chords = [
+            Held {
+                alt: true,
+                ..Held::default()
+            },
+            Held {
+                win: true,
+                ..Held::default()
+            },
+            Held {
+                ctrl: true,
+                ..Held::default()
+            },
+            Held {
+                alt: true,
+                win: true,
+                ..Held::default()
+            },
+            Held {
+                ctrl: true,
+                shift: true,
+                ..Held::default()
+            },
+        ];
+        for held in chords {
+            assert_eq!(
+                down_owner(held, FRESH, None),
+                DownOwner::Windows,
+                "{held:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shift_alone_still_opens_the_overlay() {
+        let held = Held {
+            shift: true,
+            ..Held::default()
+        };
+        assert_eq!(down_owner(held, FRESH, None), DownOwner::Matteshot);
+    }
+
+    #[test]
+    fn repeats_of_a_passed_chord_stay_with_windows_after_the_modifier_lifts() {
+        // Alt+PrtScn, let go of Alt, keep holding PrtScn: the repeats arrive
+        // bare and must not open the overlay.
+        assert_eq!(
+            down_owner(Held::default(), FRESH, Some(33)),
+            DownOwner::Windows
+        );
+        assert_eq!(
+            down_owner(Held::default(), FRESH, Some(REPEAT_WINDOW_MS - 1)),
+            DownOwner::Windows
+        );
+        // Past the repeat window it is a new press, even if the chord's
+        // key-up was never delivered.
+        assert_eq!(
+            down_owner(Held::default(), FRESH, Some(REPEAT_WINDOW_MS)),
+            DownOwner::Matteshot
+        );
+    }
+
+    #[test]
+    fn repeats_of_our_own_press_stay_ours_when_a_modifier_is_added() {
+        let ctrl = Held {
+            ctrl: true,
+            ..Held::default()
+        };
+        assert_eq!(down_owner(ctrl, 33, None), DownOwner::Matteshot);
+        assert_eq!(
+            down_owner(ctrl, REPEAT_WINDOW_MS - 1, None),
+            DownOwner::Matteshot
+        );
+        assert_eq!(down_owner(ctrl, REPEAT_WINDOW_MS, None), DownOwner::Windows);
+    }
+
+    #[test]
+    fn windows_sees_the_release_of_exactly_the_presses_it_saw_begin() {
+        assert!(up_goes_to_windows(12_345));
+        assert!(up_goes_to_windows(1));
+        assert!(!up_goes_to_windows(0));
+    }
 
     #[test]
     fn holding_the_key_still_only_captures_once() {

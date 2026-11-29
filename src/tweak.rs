@@ -24,10 +24,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindow, LoadCursorW,
     MessageBoxW, PostMessageW, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
-    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, MB_ICONERROR, MB_ICONWARNING,
-    MB_OK, WM_CLOSE, WM_CONTEXTMENU, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSW, WS_CAPTION,
-    WS_SYSMENU, WS_VISIBLE,
+    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, IDNO, IDYES, MB_ICONERROR,
+    MB_ICONWARNING, MB_OK, MB_YESNOCANCEL, WM_CLOSE, WM_CONTEXTMENU, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WNDCLASSW, WS_CAPTION, WS_SYSMENU, WS_VISIBLE,
 };
 
 use rayon::prelude::*;
@@ -83,6 +83,7 @@ const TOOLS: [&str; 9] = [
     "Arrow", "Line", "Box", "Oval", "Mark", "Text", "Blur", "Step", "Pen",
 ];
 const SIZES: [f32; 3] = [0.7, 1.0, 1.4];
+const TEXT_TOOL: usize = 5;
 const STEP_TOOL: usize = 7;
 const PEN_TOOL: usize = 8;
 /// Crop arms like a tool — it takes over the preview and Esc puts it away —
@@ -319,6 +320,11 @@ struct Document {
     /// be reopened and nudged, cleared outright, or undone, and annotations
     /// that fall outside it are hidden rather than discarded.
     crop: Option<Crop>,
+    /// The annotations and crop this capture had when it was last copied,
+    /// saved or shared, or when it opened. Anything different is work that
+    /// closing the tab would throw away.
+    saved_anns: Vec<crate::annotate::Annotation>,
+    saved_crop: Option<Crop>,
     /// `raw` reduced to `crop`. Rebuilt only when the crop changes, and absent
     /// while there is no crop so an uncropped capture never carries a second
     /// copy of itself.
@@ -351,8 +357,9 @@ struct Document {
     preview: Vec<u8>,
     preview_w: i32,
     preview_h: i32,
-    /// Cached matte+shadow+content canvas keyed by (matte, pad bits, aspect,
-    /// draft quality) — annotation edits only stamp onto a clone of this.
+    /// Cached matte+shadow canvas keyed by (matte, pad bits, aspect, draft
+    /// quality). Annotation edits only blend the annotated content onto a
+    /// clone of this.
     base_cache: Option<((usize, u32, usize, bool), RgbaImage)>,
     // Annotations, in raw-capture coordinates.
     anns: Vec<crate::annotate::Annotation>,
@@ -501,6 +508,20 @@ impl Document {
         }
     }
 
+    /// Whether the annotations or crop differ from what was last copied,
+    /// saved or shared. Compared by value rather than counted, so undoing
+    /// back to the saved state is clean again and a stray click that drew
+    /// nothing never counts.
+    fn has_unsaved_edits(&self) -> bool {
+        self.crop != self.saved_crop || self.anns != self.saved_anns
+    }
+
+    /// Record that the current edits now exist outside the editor.
+    fn mark_saved(&mut self) {
+        self.saved_anns = self.anns.clone();
+        self.saved_crop = self.crop;
+    }
+
     /// Adopt a crop and rebuild the cropped pixels. A crop covering the whole
     /// capture is stored as `None`, so "cropped back to full" and "never
     /// cropped" cannot drift apart.
@@ -540,8 +561,15 @@ struct State {
     dragging: Option<SliderDrag>,
     // Tool palette. Window-level on purpose: switching capture must not make
     // you re-pick your pen.
+    /// The unsaved-edits prompt is on screen. It runs its own message loop,
+    /// so a second close request (the installer's WM_CLOSE, say) can arrive
+    /// while it waits and must not stack another prompt or close under it.
+    close_prompt_open: bool,
     tool: Option<usize>,
     color_idx: usize,
+    /// Captions remember their own colour. Sharing `color_idx` meant picking
+    /// the Text tool turned every later arrow and box white.
+    text_color_idx: usize,
     size_idx: usize,
     caption_size: f32,
     caption_style: crate::annotate::TextStyle,
@@ -812,6 +840,35 @@ fn control_visible(state: &State, control: Ctl) -> bool {
         )
 }
 
+/// Whether the colour chips speak for captions rather than shapes.
+///
+/// A selected or in-progress annotation decides by its own kind; with nothing
+/// targeted, the armed tool does. `target_is_text` is `None` when no
+/// annotation is selected or being typed.
+fn palette_targets_text(tool: Option<usize>, target_is_text: Option<bool>) -> bool {
+    target_is_text.unwrap_or(tool == Some(TEXT_TOOL))
+}
+
+fn palette_is_text(state: &State) -> bool {
+    let doc = state.doc();
+    let target_is_text = doc
+        .editing
+        .or(doc.selected)
+        .and_then(|index| doc.anns.get(index))
+        .map(|ann| matches!(ann.shape, crate::annotate::Shape::Text { .. }));
+    palette_targets_text(state.tool, target_is_text)
+}
+
+/// The colour chip to show lit, and the colour the next annotation of the
+/// current kind is drawn in.
+fn palette_color(state: &State) -> usize {
+    if palette_is_text(state) {
+        state.text_color_idx
+    } else {
+        state.color_idx
+    }
+}
+
 fn sync_annotation_controls(state: &mut State, index: usize) {
     // Copied out first: the palette lives on the window and the annotation on
     // the document, and both hang off `state`.
@@ -819,7 +876,12 @@ fn sync_annotation_controls(state: &mut State, index: usize) {
         return;
     };
     let ann = &ann;
-    state.color_idx = ann.color.min(crate::annotate::COLORS.len() - 1);
+    let color = ann.color.min(crate::annotate::COLORS.len() - 1);
+    if matches!(ann.shape, crate::annotate::Shape::Text { .. }) {
+        state.text_color_idx = color;
+    } else {
+        state.color_idx = color;
+    }
     state.size_idx = SIZES
         .iter()
         .enumerate()
@@ -1370,12 +1432,7 @@ fn rebuild_preview(state: &mut State) {
     } else {
         None
     };
-    let mut img;
-    let (off_x, off_y);
-    if plain {
-        img = source;
-        (off_x, off_y) = (0.0, 0.0);
-    } else {
+    if !plain {
         // The resolution is part of the key: a drag-quality base must never be
         // mistaken for the full-quality one when the drag ends.
         let key = (
@@ -1385,30 +1442,23 @@ fn rebuild_preview(state: &mut State) {
             state.doc_mut().fast_preview,
         );
         if state.doc_mut().base_cache.as_ref().map(|(k, _)| *k) != Some(key) {
-            let mut base = compose::compose_base(
+            let base = compose::compose_base(
                 source.width() as usize,
                 source.height() as usize,
                 &state.doc().styles[state.doc().sel],
                 &opts,
             );
-            compose::blend_content(&mut base, &source, &opts);
             state.doc_mut().base_cache = Some((key, base));
         }
-        img = state.doc_mut().base_cache.as_ref().unwrap().1.clone();
-        let l = compose::layout(source.width() as usize, source.height() as usize, &opts);
-        (off_x, off_y) = (l.pad_x as f32, l.pad_y as f32);
     }
-    // Annotations stamp directly onto the composite at the content offset.
-    // They are in raw-capture coordinates, so a crop shifts them by its origin
-    // and the renderer clips whatever now falls outside.
-    let (ox, oy) = state.doc().content_origin();
-    crate::annotate::render(
-        &mut img,
-        &state.doc_mut().anns,
-        metric,
-        (off_x - ox * metric, off_y - oy * metric),
-        caret,
-    );
+    let origin = state.doc().content_origin();
+    let doc = state.doc();
+    let base = if plain {
+        None
+    } else {
+        doc.base_cache.as_ref().map(|(_, base)| base)
+    };
+    let img = preview_composite(source, &doc.anns, metric, origin, base, &opts, caret);
     state.doc_mut().last_rebuild = std::time::Instant::now();
     state.doc_mut().preview_w = img.width() as i32;
     state.doc_mut().preview_h = img.height() as i32;
@@ -1422,16 +1472,60 @@ fn rebuild_preview(state: &mut State) {
     state.doc_mut().preview = bgra;
 }
 
+/// Build the preview bitmap the way `render_final` builds the export:
+/// annotations go onto the content, then the content is framed.
+///
+/// Stamping them onto the finished composite instead let a caption near the
+/// edge run out over the matte in the preview while the saved image cut it
+/// off at the content edge, and showed annotations from a cropped-away area
+/// sitting on the matte. Annotations are in raw-capture coordinates, so
+/// `origin` (the crop's top-left) shifts them and whatever falls outside the
+/// content is clipped, here exactly as in the export.
+///
+/// `base` is the cached backdrop and shadow for this content size, or `None`
+/// for the plain style, which has no frame.
+fn preview_composite(
+    mut content: RgbaImage,
+    anns: &[crate::annotate::Annotation],
+    metric: f32,
+    origin: (f32, f32),
+    base: Option<&RgbaImage>,
+    opts: &ComposeOpts,
+    caret: Option<usize>,
+) -> RgbaImage {
+    let (ox, oy) = origin;
+    crate::annotate::render(
+        &mut content,
+        anns,
+        metric,
+        (-ox * metric, -oy * metric),
+        caret,
+    );
+    match base {
+        None => content,
+        Some(base) => {
+            let mut framed = base.clone();
+            compose::blend_content(&mut framed, &content, opts);
+            framed
+        }
+    }
+}
+
 /// Full-quality result with the current tweaks and annotations applied.
 fn final_image(state: &State) -> RgbaImage {
+    final_image_of(state.doc(), state.export_scale)
+}
+
+/// The same for any open capture, not only the tab on screen.
+fn final_image_of(doc: &Document, export_scale: u32) -> RgbaImage {
     render_final(
-        state.doc().content(),
-        &state.doc().anns,
-        state.doc().content_origin(),
-        &state.doc().styles[state.doc().sel],
-        (state.doc().pad_factor, ASPECTS[state.doc().aspect_idx].1),
-        state.export_scale,
-        state.doc().output_max_edge,
+        doc.content(),
+        &doc.anns,
+        doc.content_origin(),
+        &doc.styles[doc.sel],
+        (doc.pad_factor, ASPECTS[doc.aspect_idx].1),
+        export_scale,
+        doc.output_max_edge,
     )
 }
 
@@ -2412,7 +2506,7 @@ unsafe fn paint(hdc: HDC, state: &State) {
                 let ring = CreatePen(
                     PS_SOLID,
                     2,
-                    if state.color_idx == *n {
+                    if palette_color(state) == *n {
                         state.theme.accent
                     } else {
                         state.theme.chip_line
@@ -2579,6 +2673,7 @@ unsafe fn copy_image(hwnd: HWND, state: &mut State) {
         |path| output::to_clipboard(&img, Some(path)),
     ) {
         Ok(_) => {
+            state.doc_mut().mark_saved();
             let _ = Config::update(|cfg| cfg.last_style = state.doc_mut().sel);
             if cfg.keep_editor_open {
                 state.copy_hint = Some(("copied".into(), std::time::Instant::now()));
@@ -3074,8 +3169,7 @@ unsafe fn activate(hwnd: HWND, state: &mut State, ctl: Ctl) {
             state.tool = tool_after_pick(state.tool, n);
             if state.tool.is_some() {
                 state.doc_mut().selected = None;
-                if n == 5 {
-                    state.color_idx = 3;
+                if n == TEXT_TOOL {
                     state.caption_style = crate::annotate::TextStyle::Box;
                 }
             }
@@ -3084,7 +3178,11 @@ unsafe fn activate(hwnd: HWND, state: &mut State, ctl: Ctl) {
             return;
         }
         Ctl::Color(n) => {
-            state.color_idx = n;
+            if palette_is_text(state) {
+                state.text_color_idx = n;
+            } else {
+                state.color_idx = n;
+            }
             // Recolor whatever is selected or being typed.
             let target = state.doc_mut().editing.or(state.doc_mut().selected);
             if let Some(i) = target {
@@ -3195,6 +3293,7 @@ unsafe fn activate(hwnd: HWND, state: &mut State, ctl: Ctl) {
                 Some(&state.doc().title),
             ) {
                 Ok(_) => {
+                    state.doc_mut().mark_saved();
                     let active = state.active;
                     close_tab(hwnd, state, active);
                 }
@@ -3234,6 +3333,8 @@ unsafe fn share_current(hwnd: HWND, state: &mut State) {
     let style_name = state.doc().styles[state.doc().sel].name;
     match output::save_png(&img, style_name, &cfg.save_dir(), Some(&state.doc().title)) {
         Ok(path) => {
+            // The file is on disk whatever the upload does.
+            state.doc_mut().mark_saved();
             if !start_share_upload(&mut state.pending_share, || {
                 crate::share::share_in_background(hwnd, path)
             }) {
@@ -3490,7 +3591,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         .find(|(_, tab)| in_rect(&tab.rect, x, y))
                     {
                         if state.docs.len() > 1 && in_rect(&tab.close, x, y) {
-                            close_tab(hwnd, state, index);
+                            request_close_tab(hwnd, state, index);
                         } else {
                             activate_tab(hwnd, state, index);
                         }
@@ -3619,6 +3720,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let box_opacity = state.caption_box_opacity;
                     let caption_size = state.caption_size;
                     let caption_style = state.caption_style;
+                    let caption_color = state.text_color_idx;
                     use crate::annotate::Shape;
                     let drag_shape = match tool {
                         0 => Some(Shape::Arrow { from: p, to: p }),
@@ -3667,7 +3769,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 pos: p,
                                 text: String::new(),
                             },
-                            color: 3,
+                            color: caption_color,
                             size: caption_size,
                             text_style: caption_style,
                             text_box_opacity: box_opacity,
@@ -3840,7 +3942,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     .enumerate()
                     .find(|(_, tab)| in_rect(&tab.rect, x, y))
                 {
-                    close_tab(hwnd, state, index);
+                    request_close_tab(hwnd, state, index);
                 }
             }
             LRESULT(0)
@@ -4042,7 +4144,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                     if key == b'W' as u16 {
                         let active = state.active;
-                        close_tab(hwnd, state, active);
+                        request_close_tab(hwnd, state, active);
+                        return LRESULT(0);
+                    }
+                    // Ctrl+S is the Save chip: it writes the file and closes
+                    // the tab, the same "I'm done" the button means.
+                    if key == b'S' as u16 {
+                        commit_editing(state);
+                        activate(hwnd, state, Ctl::Save);
                         return LRESULT(0);
                     }
                     // Ctrl+1..8 pick a tab directly, Ctrl+9 the last one,
@@ -4083,7 +4192,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         } else {
                             let active = state.active;
-                            close_tab(hwnd, state, active);
+                            request_close_tab(hwnd, state, active);
                         }
                     }
                     v if v == VK_RETURN.0 => {
@@ -4116,24 +4225,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
                     }
-                    // Tool shortcuts (A/R/T/B/P) and colors (1-4).
-                    0x41 if state.doc_mut().editing.is_none() => {
-                        activate(hwnd, state, Ctl::Tool(0))
-                    } // Arrow
-                    0x52 if state.doc_mut().editing.is_none() => {
-                        activate(hwnd, state, Ctl::Tool(2))
-                    } // Rectangle
-                    0x54 if state.doc_mut().editing.is_none() => {
-                        activate(hwnd, state, Ctl::Tool(5))
-                    } // Text
-                    0x42 if state.doc_mut().editing.is_none() => {
-                        activate(hwnd, state, Ctl::Tool(6))
-                    } // Blur
-                    0x50 if state.doc_mut().editing.is_none() => {
-                        activate(hwnd, state, Ctl::Tool(PEN_TOOL))
-                    } // Pen
-                    v @ 0x31..=0x34 if state.doc_mut().editing.is_none() => {
-                        activate(hwnd, state, Ctl::Color((v - 0x31) as usize))
+                    // Tool shortcuts (A/R/T/B/P) and colors (1-4), bare keys
+                    // only: Ctrl+A or Ctrl+R must not arm a tool.
+                    key if state.doc().editing.is_none() => {
+                        let alt_down = windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
+                            windows::Win32::UI::Input::KeyboardAndMouse::VK_MENU.0 as i32,
+                        ) < 0;
+                        if let Some(ctl) = key_shortcut(key, ctrl_down, alt_down) {
+                            activate(hwnd, state, ctl);
+                        }
                     }
                     _ => {}
                 }
@@ -4326,6 +4426,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_CLOSE => {
+            if let Some(state) = state_of(hwnd) {
+                let ids: Vec<u64> = state.docs.iter().map(|doc| doc.id).collect();
+                if !confirm_close(hwnd, state, &ids) {
+                    return LRESULT(0);
+                }
+            }
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
@@ -4778,6 +4884,8 @@ fn build_document(raw: RgbaImage, styles: Vec<Style>, initial: usize, title: Str
         preview_h: 1,
         base_cache: None,
         anns: Vec::new(),
+        saved_anns: Vec::new(),
+        saved_crop: None,
         drawing: false,
         editing: None,
         editing_original: None,
@@ -4848,6 +4956,122 @@ fn tab_for_digit(digit: usize, count: usize) -> Option<usize> {
     }
     let target = if digit == 8 { count - 1 } else { digit };
     (target < count).then_some(target)
+}
+
+/// The control a bare key press activates: A, R, T, B and P arm tools and
+/// 1 to 4 pick a colour. A chord is never one of these, so Ctrl+A, Ctrl+R,
+/// Ctrl+T, Ctrl+B and Ctrl+P (and AltGr combinations) leave the tools alone.
+fn key_shortcut(key: u16, ctrl: bool, alt: bool) -> Option<Ctl> {
+    if ctrl || alt {
+        return None;
+    }
+    match key {
+        0x41 => Some(Ctl::Tool(0)),         // A: Arrow
+        0x52 => Some(Ctl::Tool(2)),         // R: Rectangle
+        0x54 => Some(Ctl::Tool(TEXT_TOOL)), // T: Text
+        0x42 => Some(Ctl::Tool(6)),         // B: Blur
+        0x50 => Some(Ctl::Tool(PEN_TOOL)),  // P: Pen
+        0x31..=0x34 => Some(Ctl::Color((key - 0x31) as usize)),
+        _ => None,
+    }
+}
+
+/// The question asked before closing captures with unsaved edits.
+fn unsaved_prompt(count: usize) -> String {
+    if count == 1 {
+        "This screenshot has edits that have not been copied or saved.\n\nSave it before closing?"
+            .to_string()
+    } else {
+        format!(
+            "{count} screenshots have edits that have not been copied or saved.\n\nSave them before closing?"
+        )
+    }
+}
+
+/// Ask before closing captures whose annotations or crop exist nowhere else.
+/// Returns whether the close may go ahead. Yes saves each one first, No
+/// discards, Cancel keeps everything open.
+///
+/// Captures are named by id, not tab index: the prompt runs a message loop,
+/// and a new capture can join the window or a tab can go while it waits.
+unsafe fn confirm_close(hwnd: HWND, state: &mut State, ids: &[u64]) -> bool {
+    if state.close_prompt_open {
+        return false;
+    }
+    // A caption still being typed is part of the work, and a brand-new empty
+    // one is not: settle it before deciding whether anything is unsaved.
+    if ids.contains(&state.doc().id) && commit_editing(state) {
+        rebuild_preview(state);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+    let unsaved: Vec<u64> = state
+        .docs
+        .iter()
+        .filter(|doc| ids.contains(&doc.id) && doc.has_unsaved_edits())
+        .map(|doc| doc.id)
+        .collect();
+    if unsaved.is_empty() {
+        return true;
+    }
+    let message = HSTRING::from(unsaved_prompt(unsaved.len()));
+    state.close_prompt_open = true;
+    let answer = MessageBoxW(
+        Some(hwnd),
+        PCWSTR(message.as_ptr()),
+        w!("Matteshot"),
+        MB_YESNOCANCEL | MB_ICONWARNING,
+    );
+    state.close_prompt_open = false;
+    if answer == IDNO {
+        return true;
+    }
+    if answer != IDYES {
+        return false;
+    }
+    let cfg = Config::load();
+    for id in unsaved {
+        let Some(doc) = state.docs.iter().find(|doc| doc.id == id) else {
+            continue;
+        };
+        let img = final_image_of(doc, state.export_scale);
+        let saved = output::save_png(
+            &img,
+            doc.styles[doc.sel].name,
+            &cfg.save_dir(),
+            Some(&doc.title),
+        );
+        match saved {
+            Ok(_) => {
+                if let Some(doc) = state.docs.iter_mut().find(|doc| doc.id == id) {
+                    doc.mark_saved();
+                }
+            }
+            Err(error) => {
+                show_output_error(
+                    hwnd,
+                    "The edited screenshot could not be saved. Your tab is still open.",
+                    &error,
+                    true,
+                );
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Close a tab because the user asked to (Esc, Ctrl+W, the tab's close
+/// button, a middle click), after checking for unsaved edits.
+unsafe fn request_close_tab(hwnd: HWND, state: &mut State, index: usize) {
+    let Some(id) = state.docs.get(index).map(|doc| doc.id) else {
+        return;
+    };
+    if !confirm_close(hwnd, state, &[id]) {
+        return;
+    }
+    if let Some(index) = state.docs.iter().position(|doc| doc.id == id) {
+        close_tab(hwnd, state, index);
+    }
 }
 
 /// Close one capture. The window goes with the last of them.
@@ -4977,7 +5201,10 @@ fn create_window(document: Document, monitor: HMONITOR) -> Result<()> {
         hover: -1,
         dragging: None,
         tool: None,
+        close_prompt_open: false,
         color_idx: 0,
+        // White, the caption default the Text tool used to force.
+        text_color_idx: 3,
         caret_on: true,
         size_idx: 1,
         caption_size: 1.75,
@@ -6609,5 +6836,237 @@ mod tests {
                 rect.left >= 0 && rect.right <= width && rect.bottom <= height
             }));
         }
+    }
+}
+
+#[cfg(test)]
+mod wave1_editor_tests {
+    use super::{
+        build_document, key_shortcut, palette_targets_text, preview_composite, render_final,
+        unsaved_prompt, Crop, Ctl, PEN_TOOL, TEXT_TOOL,
+    };
+    use crate::annotate::{Annotation, Shape, TextStyle};
+    use crate::compose::{self, ComposeOpts};
+    use image::{Rgba, RgbaImage};
+
+    fn line(from: (f32, f32), to: (f32, f32)) -> Annotation {
+        Annotation {
+            shape: Shape::Line { from, to },
+            color: 0,
+            size: 1.0,
+            text_style: TextStyle::Shadow,
+            text_box_opacity: 1.0,
+        }
+    }
+
+    fn framed_style(content: &RgbaImage) -> crate::style::Style {
+        let style = crate::style::variants(content).remove(0);
+        assert!(!compose::is_plain(&style));
+        style
+    }
+
+    const PAD: f32 = 0.14;
+
+    fn preview_of(
+        content: &RgbaImage,
+        anns: &[Annotation],
+        origin: (f32, f32),
+        style: &crate::style::Style,
+    ) -> RgbaImage {
+        let opts = ComposeOpts {
+            metric_scale: 1.0,
+            pad_factor: PAD,
+            aspect: None,
+        };
+        let base = compose::compose_base(
+            content.width() as usize,
+            content.height() as usize,
+            style,
+            &opts,
+        );
+        preview_composite(content.clone(), anns, 1.0, origin, Some(&base), &opts, None)
+    }
+
+    #[test]
+    fn the_preview_shows_exactly_what_the_export_writes() {
+        // An annotation running off the right edge of the content. The
+        // preview used to draw it on over the matte while the saved image
+        // cut it at the content edge.
+        let content = RgbaImage::from_pixel(200, 120, Rgba([40, 40, 40, 255]));
+        let style = framed_style(&content);
+        let anns = vec![line((150.0, 60.0), (320.0, 60.0))];
+
+        let preview = preview_of(&content, &anns, (0.0, 0.0), &style);
+        let exported = render_final(
+            &content,
+            &anns,
+            (0.0, 0.0),
+            &style,
+            (PAD, None),
+            1,
+            crate::output::OUTPUT_ORIGINAL,
+        );
+        assert_eq!(preview.dimensions(), exported.dimensions());
+        assert!(preview == exported, "preview and export differ");
+
+        // And the agreement is the clipped one: the matte beside the content
+        // is untouched, while the line is there inside it.
+        let bare = preview_of(&content, &[], (0.0, 0.0), &style);
+        let opts = ComposeOpts {
+            metric_scale: 1.0,
+            pad_factor: PAD,
+            aspect: None,
+        };
+        let layout = compose::layout(200, 120, &opts);
+        let (edge, row) = (layout.pad_x as u32 + 200, layout.pad_y as u32 + 60);
+        for x in edge..preview.width() {
+            assert_eq!(preview.get_pixel(x, row), bare.get_pixel(x, row), "x {x}");
+        }
+        assert_ne!(
+            preview.get_pixel(edge - 20, row),
+            bare.get_pixel(edge - 20, row)
+        );
+    }
+
+    #[test]
+    fn an_annotation_outside_the_crop_never_lands_on_the_matte() {
+        // Raw-coordinate annotation entirely left of a crop that starts at
+        // x=100. Shifted by the crop origin it sits at negative content x,
+        // which is over the matte's left padding in composite space.
+        let content = RgbaImage::from_pixel(200, 120, Rgba([40, 40, 40, 255]));
+        let style = framed_style(&content);
+        let anns = vec![line((60.0, 60.0), (95.0, 60.0))];
+
+        let preview = preview_of(&content, &anns, (100.0, 0.0), &style);
+        let bare = preview_of(&content, &[], (100.0, 0.0), &style);
+        assert!(preview == bare, "a cropped-away annotation was drawn");
+    }
+
+    #[test]
+    fn the_plain_style_preview_is_the_annotated_content() {
+        let content = RgbaImage::from_pixel(120, 80, Rgba([40, 40, 40, 255]));
+        let anns = vec![line((10.0, 40.0), (110.0, 40.0))];
+        let opts = ComposeOpts::default();
+        let preview = preview_composite(content.clone(), &anns, 1.0, (0.0, 0.0), None, &opts, None);
+        assert_eq!(preview.dimensions(), content.dimensions());
+        assert_ne!(preview.get_pixel(60, 40), content.get_pixel(60, 40));
+        assert_eq!(preview.get_pixel(60, 5), content.get_pixel(60, 5));
+    }
+
+    #[test]
+    fn the_armed_tool_decides_the_palette_when_nothing_is_selected() {
+        assert!(palette_targets_text(Some(TEXT_TOOL), None));
+        // Arrow, Box, Pen and no tool at all use the shape colour, which the
+        // Text tool no longer overwrites.
+        assert!(!palette_targets_text(Some(0), None));
+        assert!(!palette_targets_text(Some(2), None));
+        assert!(!palette_targets_text(Some(PEN_TOOL), None));
+        assert!(!palette_targets_text(None, None));
+    }
+
+    #[test]
+    fn a_selected_annotation_decides_the_palette_by_its_own_kind() {
+        // A selected caption recolours as a caption with no tool armed, and
+        // a selected shape stays a shape even with Text armed.
+        assert!(palette_targets_text(None, Some(true)));
+        assert!(!palette_targets_text(Some(TEXT_TOOL), Some(false)));
+        assert!(palette_targets_text(Some(0), Some(true)));
+    }
+
+    #[test]
+    fn bare_keys_arm_tools_and_pick_colours() {
+        assert!(key_shortcut(0x41, false, false) == Some(Ctl::Tool(0)));
+        assert!(key_shortcut(0x52, false, false) == Some(Ctl::Tool(2)));
+        assert!(key_shortcut(0x54, false, false) == Some(Ctl::Tool(TEXT_TOOL)));
+        assert!(key_shortcut(0x42, false, false) == Some(Ctl::Tool(6)));
+        assert!(key_shortcut(0x50, false, false) == Some(Ctl::Tool(PEN_TOOL)));
+        assert!(key_shortcut(0x31, false, false) == Some(Ctl::Color(0)));
+        assert!(key_shortcut(0x34, false, false) == Some(Ctl::Color(3)));
+        assert!(key_shortcut(0x35, false, false).is_none());
+        assert!(key_shortcut(0x53, false, false).is_none());
+    }
+
+    #[test]
+    fn ctrl_and_alt_chords_never_arm_a_tool() {
+        // Ctrl+A, Ctrl+R, Ctrl+T, Ctrl+B and Ctrl+P used to fall through to
+        // the bare-letter shortcuts and arm Arrow, Box, Text, Blur and Pen.
+        for key in [0x41u16, 0x52, 0x54, 0x42, 0x50, 0x31, 0x34] {
+            assert!(key_shortcut(key, true, false).is_none(), "ctrl+{key:#x}");
+            assert!(key_shortcut(key, false, true).is_none(), "alt+{key:#x}");
+            assert!(key_shortcut(key, true, true).is_none(), "altgr+{key:#x}");
+        }
+    }
+
+    fn document() -> super::Document {
+        let raw = RgbaImage::from_pixel(64, 48, Rgba([40, 40, 40, 255]));
+        let styles = crate::style::variants(&raw);
+        build_document(raw, styles, 0, "test".into())
+    }
+
+    #[test]
+    fn a_fresh_capture_has_nothing_to_lose() {
+        assert!(!document().has_unsaved_edits());
+    }
+
+    #[test]
+    fn an_annotation_is_unsaved_until_it_is_copied_or_saved() {
+        let mut doc = document();
+        doc.push_history();
+        doc.anns.push(line((1.0, 1.0), (30.0, 30.0)));
+        assert!(doc.has_unsaved_edits());
+
+        doc.mark_saved();
+        assert!(!doc.has_unsaved_edits());
+
+        // Editing again after a save is new unsaved work.
+        doc.push_history();
+        doc.anns[0].color = 2;
+        assert!(doc.has_unsaved_edits());
+    }
+
+    #[test]
+    fn undoing_back_to_the_saved_state_is_clean_again() {
+        let mut doc = document();
+        doc.push_history();
+        doc.anns.push(line((1.0, 1.0), (30.0, 30.0)));
+        assert!(doc.has_unsaved_edits());
+        assert!(doc.undo());
+        assert!(!doc.has_unsaved_edits());
+    }
+
+    #[test]
+    fn a_stray_click_that_drew_nothing_is_not_unsaved_work() {
+        // The edit pushes its undo step first and discards it when nothing
+        // came of it. Counting pushes would prompt for this.
+        let mut doc = document();
+        doc.push_history();
+        doc.discard_history();
+        assert!(!doc.has_unsaved_edits());
+    }
+
+    #[test]
+    fn a_crop_is_unsaved_work_too() {
+        let mut doc = document();
+        doc.set_crop(Some(Crop {
+            x: 4,
+            y: 4,
+            w: 32,
+            h: 24,
+        }));
+        assert!(doc.has_unsaved_edits());
+        doc.mark_saved();
+        assert!(!doc.has_unsaved_edits());
+        doc.set_crop(None);
+        assert!(doc.has_unsaved_edits());
+    }
+
+    #[test]
+    fn the_prompt_counts_the_captures_it_is_about() {
+        let one = unsaved_prompt(1);
+        assert!(one.starts_with("This screenshot has edits"));
+        assert!(one.ends_with("Save it before closing?"));
+        let three = unsaved_prompt(3);
+        assert!(three.starts_with("3 screenshots have edits"));
+        assert!(three.ends_with("Save them before closing?"));
     }
 }

@@ -19,7 +19,7 @@ pub const COLORS: [[u8; 3]; 4] = [
     [245, 245, 245],
 ];
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum Shape {
     Arrow {
         from: (f32, f32),
@@ -66,7 +66,7 @@ pub enum TextStyle {
     Box,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Annotation {
     pub shape: Shape,
     pub color: usize,
