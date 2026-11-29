@@ -2068,6 +2068,58 @@ pub fn refresh() {
     }
 }
 
+/// What one of Matteshot's own shortcuts means when it is pressed while a
+/// chip is recording. `RegisterHotKey` takes the combo before Settings ever
+/// sees the key, so without this the press ran a capture (the window one fails
+/// on Settings itself with "No active app window to capture").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordedHotkey {
+    /// The chip is recording its own current combo: keep it and stop.
+    Keep,
+    /// The combo belongs to the other shortcut: refuse it and keep waiting.
+    Reject,
+}
+
+fn recorded_hotkey(capturing: Shortcut, pressed_window_shortcut: bool) -> RecordedHotkey {
+    let pressed = if pressed_window_shortcut {
+        Shortcut::Window
+    } else {
+        Shortcut::Screen
+    };
+    if pressed == capturing {
+        RecordedHotkey::Keep
+    } else {
+        RecordedHotkey::Reject
+    }
+}
+
+/// Called by the resident for a capture shortcut's `WM_HOTKEY`. Returns true
+/// when a Settings chip is recording and has taken the press, in which case
+/// the caller must not run the capture.
+pub fn take_recorded_hotkey(pressed_window_shortcut: bool) -> bool {
+    unsafe {
+        let hwnd = HWND(WINDOW.load(Ordering::SeqCst) as *mut _);
+        if hwnd.0.is_null() || !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        let Some(state) = state_of(hwnd) else {
+            return false;
+        };
+        let Some(which) = state.capturing else {
+            return false;
+        };
+        match recorded_hotkey(which, pressed_window_shortcut) {
+            RecordedHotkey::Keep => {
+                state.capturing = None;
+                state.hotkey_rejected = false;
+            }
+            RecordedHotkey::Reject => state.hotkey_rejected = true,
+        }
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        true
+    }
+}
+
 /// Whether the settings surface still exists.
 ///
 /// The resident shares its normal message loop with this non-modal window, but
@@ -2077,6 +2129,31 @@ pub fn is_open() -> bool {
     unsafe {
         let hwnd = HWND(WINDOW.load(Ordering::SeqCst) as *mut _);
         !hwnd.0.is_null() && IsWindow(Some(hwnd)).as_bool()
+    }
+}
+
+#[cfg(test)]
+mod recorded_hotkey_tests {
+    use super::{recorded_hotkey, RecordedHotkey, Shortcut};
+
+    #[test]
+    fn a_chips_own_combo_is_kept_and_the_other_ones_is_refused() {
+        assert_eq!(
+            recorded_hotkey(Shortcut::Window, true),
+            RecordedHotkey::Keep
+        );
+        assert_eq!(
+            recorded_hotkey(Shortcut::Screen, false),
+            RecordedHotkey::Keep
+        );
+        assert_eq!(
+            recorded_hotkey(Shortcut::Screen, true),
+            RecordedHotkey::Reject
+        );
+        assert_eq!(
+            recorded_hotkey(Shortcut::Window, false),
+            RecordedHotkey::Reject
+        );
     }
 }
 
