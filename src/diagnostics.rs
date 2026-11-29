@@ -360,6 +360,29 @@ mod tests {
     }
 
     #[test]
+    fn the_scrub_takes_paths_and_leaves_what_only_looks_like_one() {
+        // A URL has a letter, a colon and a slash too, but mid-word.
+        assert_eq!(
+            without_paths("update check https://matteshot.app/release.json failed"),
+            "update check https://matteshot.app/release.json failed"
+        );
+        // A drive letter with nothing after it is not a path, and must not
+        // be read past the end of the line.
+        assert_eq!(without_paths("no such drive C:"), "no such drive C:");
+        assert_eq!(without_paths("C:"), "C:");
+        // A path ends at the space after it. A slash several words later
+        // belongs to the sentence, not to the path.
+        assert_eq!(
+            without_paths("saved C:\\out\\a.png then opened it and/or copied it"),
+            "saved <path> then opened it and/or copied it"
+        );
+        assert_eq!(
+            without_paths("wrote D:\\a.txt   and   then   much   later   x/y"),
+            "wrote <path>   and   then   much   later   x/y"
+        );
+    }
+
+    #[test]
     fn ordinary_lifecycle_lines_are_logged_unchanged() {
         for line in [
             "app start version=0.21.1",
