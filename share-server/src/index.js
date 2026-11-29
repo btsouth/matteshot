@@ -13,6 +13,7 @@ const ALLOWED_CONTENT_TYPES = new Map([
   ["image/png", "image"],
   ["video/mp4", "video"],
 ]);
+const EXTENSIONS = { image: "png", video: "mp4" };
 
 // Cloudflare's Free plan caps a request body at 100 MB. Refuse the same size
 // here so the app and the server tell the same story.
@@ -76,12 +77,12 @@ export default {
 
       const previewMatch = url.pathname.match(/^\/s\/([^/]+)$/);
       if (request.method === "GET" && previewMatch) {
-        return await previewPage(previewMatch[1], env);
+        return await previewPage(previewMatch[1], env, url);
       }
 
       const rawMatch = url.pathname.match(/^\/s\/([^/]+)\/raw$/);
       if (request.method === "GET" && rawMatch) {
-        return await rawObject(rawMatch[1], env);
+        return await rawObject(request, rawMatch[1], env);
       }
 
       if (request.method === "GET" && url.pathname === "/robots.txt") {
@@ -206,8 +207,11 @@ async function createShare(request, env, url) {
     throw new RequestError("The attached file does not match its declared type.", 415);
   }
 
+  // The file itself, not `await file.arrayBuffer()`: the multipart parser
+  // already holds the upload in memory once, and a second full copy of a
+  // 100 MB recording does not fit in a Worker's 128 MB.
   const id = generateShareId();
-  await env.SHARES.put(id, await file.arrayBuffer(), {
+  await env.SHARES.put(id, file, {
     httpMetadata: { contentType: file.type },
     customMetadata: { kind, createdAt: new Date().toISOString(), token: tokenId },
   });
@@ -276,19 +280,40 @@ function expiresAt(object, env) {
   return Number.isFinite(uploaded) ? uploaded + ttlMs(env) : 0;
 }
 
+/// The upload's metadata if it exists and has not expired. No body: the
+/// preview page never needs one, and the raw route asks for the bytes it is
+/// going to send once it knows which those are.
 async function liveObject(id, env) {
   if (!env.SHARES) throw new RequestError("Share storage is not configured.", 503);
   if (!ID_PATTERN.test(id)) return null;
-  const object = await env.SHARES.get(id);
+  const object = await env.SHARES.head(id);
   if (!object || Date.now() >= expiresAt(object, env)) return null;
   return object;
 }
 
-async function previewPage(id, env) {
+function kindOf(object) {
+  return object.customMetadata?.kind === "video" ? "video" : "image";
+}
+
+/// What a browser saves the file as. Without it every download was named
+/// after the last path segment: `raw`, with no extension.
+function downloadName(id, kind) {
+  return `matteshot-${id}.${EXTENSIONS[kind]}`;
+}
+
+function escapeHtml(text) {
+  return String(text).replace(
+    /[&<>"']/g,
+    (character) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character],
+  );
+}
+
+async function previewPage(id, env, url) {
   const object = await liveObject(id, env);
   if (!object) return html(expiredPage(), 404);
 
-  const kind = object.customMetadata?.kind === "video" ? "video" : "image";
+  const kind = kindOf(object);
   // The image is the raw file at its native resolution. Clicking toggles its
   // box between fitting the viewport and 1:1 pixels, in place.
   const media =
@@ -296,6 +321,23 @@ async function previewPage(id, env) {
       ? `<video src="/s/${id}/raw" controls playsinline preload="metadata"></video>`
       : `<input id="zoom" type="checkbox" hidden />
   <label for="zoom"><img src="/s/${id}/raw" id="shot" alt="Shared screenshot" /></label>`;
+  // Link previews in chat apps read these. They need an absolute URL.
+  const rawUrl = escapeHtml(`https://${url.host}/s/${id}/raw`);
+  const pageUrl = escapeHtml(`https://${url.host}/s/${id}`);
+  const preview =
+    kind === "video"
+      ? `<meta property="og:type" content="video.other" />
+<meta property="og:video" content="${rawUrl}" />
+<meta property="og:video:secure_url" content="${rawUrl}" />
+<meta property="og:video:type" content="video/mp4" />
+<meta name="twitter:card" content="summary" />`
+      : `<meta property="og:type" content="website" />
+<meta property="og:image" content="${rawUrl}" />
+<meta property="og:image:secure_url" content="${rawUrl}" />
+<meta property="og:image:type" content="image/png" />
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:image" content="${rawUrl}" />`;
+  const title = kind === "video" ? "Recording shared with Matteshot" : "Screenshot shared with Matteshot";
 
   return html(`<!doctype html>
 <html lang="en">
@@ -304,12 +346,20 @@ async function previewPage(id, env) {
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <meta name="robots" content="noindex" />
 <title>Shared with Matteshot</title>
+<meta property="og:title" content="${title}" />
+<meta property="og:site_name" content="Matteshot" />
+<meta property="og:url" content="${pageUrl}" />
+${preview}
 <style>
   :root { color-scheme: dark; }
-  body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; align-items: center;
+  /* Centred with auto margins, not align-items. A zoomed image wider than
+     the page then overflows to the right only, where it can be scrolled to;
+     centring it pushed its left edge off the page with no way to reach it. */
+  body { margin: 0; min-height: 100vh; display: flex; flex-direction: column;
     justify-content: center; gap: 20px; background: #151311; color: #e4e0db;
     font: 15px/1.5 -apple-system, "Segoe UI", sans-serif; padding: 24px; box-sizing: border-box;
     overflow: auto; }
+  body > * { margin-left: auto; margin-right: auto; }
   video { max-width: min(96vw, 1900px); max-height: 88vh; border-radius: 10px;
     box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45); }
   #shot { max-width: 96vw; max-height: 88vh; border-radius: 10px;
@@ -323,27 +373,76 @@ async function previewPage(id, env) {
 </head>
 <body>
   ${media}
-  <a class="download" href="/s/${id}/raw" download>Download original</a>
+  <a class="download" href="/s/${id}/raw" download="${downloadName(id, kind)}">Download original</a>
   <footer>Shared with <a href="https://matteshot.app">Matteshot</a></footer>
 </body>
 </html>`);
 }
 
-async function rawObject(id, env) {
-  const object = await liveObject(id, env);
-  if (!object) return json({ error: "This link is no longer available." }, 404);
+/// One `Range` header against a file of `size` bytes.
+///
+/// Returns `null` to serve the whole file (no header, a unit other than
+/// bytes, several ranges, or anything malformed: RFC 9110 says to ignore a
+/// Range that cannot be parsed), `{ unsatisfiable: true }` when the range
+/// starts past the end, and `{ offset, length }` otherwise.
+function parseRange(header, size) {
+  if (!header) return null;
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+  if (!match) return null;
+  const [, first, last] = match;
+  if (first === "" && last === "") return null;
+  if (first === "") {
+    // "bytes=-500": the final 500 bytes.
+    const suffix = Number(last);
+    if (suffix === 0 || size === 0) return { unsatisfiable: true };
+    const length = Math.min(suffix, size);
+    return { offset: size - length, length };
+  }
+  const offset = Number(first);
+  if (offset >= size) return { unsatisfiable: true };
+  const end = last === "" ? size - 1 : Math.min(Number(last), size - 1);
+  if (end < offset) return null;
+  return { offset, length: end - offset + 1 };
+}
+
+/// The file's bytes. Honours a single byte range: Safari will not play a
+/// video from a server that does not, and other browsers need ranges to
+/// seek, or to start a recording whose index sits at the end of the file,
+/// without first downloading all of it.
+async function rawObject(request, id, env) {
+  const head = await liveObject(id, env);
+  if (!head) return json({ error: "This link is no longer available." }, 404);
   // Immutable once uploaded, so cache hard, but never past the expiry: a copy
   // fetched the day before must not stay viewable for another full term.
-  const maxAge = Math.max(0, Math.floor((expiresAt(object, env) - Date.now()) / 1000));
-  const contentType = object.httpMetadata?.contentType;
+  const maxAge = Math.max(0, Math.floor((expiresAt(head, env) - Date.now()) / 1000));
+  const contentType = head.httpMetadata?.contentType;
+  const headers = {
+    ...securityHeaders(),
+    "Content-Type": ALLOWED_CONTENT_TYPES.has(contentType) ? contentType : "application/octet-stream",
+    "Cache-Control": `public, max-age=${maxAge}, immutable`,
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+    "X-Robots-Tag": "noindex, nofollow, noarchive",
+    "Accept-Ranges": "bytes",
+    // Inline, so the preview page can still show it; the name is what a
+    // download is saved as.
+    "Content-Disposition": `inline; filename="${downloadName(id, kindOf(head))}"`,
+  };
+
+  const range = parseRange(request.headers.get("Range"), head.size);
+  if (range?.unsatisfiable) {
+    return new Response(null, {
+      status: 416,
+      headers: { ...headers, "Content-Range": `bytes */${head.size}` },
+    });
+  }
+  const object = await env.SHARES.get(id, range ? { range } : undefined);
+  // Deleted between the two calls.
+  if (!object) return json({ error: "This link is no longer available." }, 404);
+  if (!range) return new Response(object.body, { headers });
+  const end = range.offset + range.length - 1;
   return new Response(object.body, {
-    headers: {
-      ...securityHeaders(),
-      "Content-Type": ALLOWED_CONTENT_TYPES.has(contentType) ? contentType : "application/octet-stream",
-      "Cache-Control": `public, max-age=${maxAge}, immutable`,
-      "Content-Security-Policy": "default-src 'none'; sandbox",
-      "X-Robots-Tag": "noindex, nofollow, noarchive",
-    },
+    status: 206,
+    headers: { ...headers, "Content-Range": `bytes ${range.offset}-${end}/${head.size}` },
   });
 }
 
