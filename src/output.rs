@@ -390,10 +390,15 @@ fn clipboard_unchanged(written: u32, now: u32) -> bool {
 /// Empty the clipboard, but only while it still holds the write `written`
 /// was read after. Something the user copied since is theirs to keep.
 pub fn clear_clipboard_if_unchanged(written: u32) -> Result<bool> {
+    if written == 0 {
+        return Ok(false);
+    }
+    // Open the clipboard first so no other app can write between checking the
+    // sequence number and emptying it.
+    let _clipboard = open_clipboard()?;
     if !clipboard_unchanged(written, clipboard_sequence()) {
         return Ok(false);
     }
-    let _clipboard = open_clipboard()?;
     unsafe { EmptyClipboard() }.context("empty clipboard")?;
     Ok(true)
 }

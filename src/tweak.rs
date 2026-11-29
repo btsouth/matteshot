@@ -4070,10 +4070,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         state.redact_solid = solid;
                         // A selected redaction switches style too, undoably.
                         if let Some(selected) = state.doc().selected {
-                            let is_blur = state.doc().anns.get(selected).is_some_and(|ann| {
-                                matches!(ann.shape, crate::annotate::Shape::Blur { .. })
+                            let changes_style = state.doc().anns.get(selected).is_some_and(|ann| {
+                                matches!(ann.shape, crate::annotate::Shape::Blur { solid: cur, .. } if cur != solid)
                             });
-                            if is_blur {
+                            if changes_style {
                                 state.doc_mut().push_history();
                                 if let Some(crate::annotate::Shape::Blur { solid: style, .. }) =
                                     state.doc_mut().anns.get_mut(selected).map(|a| &mut a.shape)

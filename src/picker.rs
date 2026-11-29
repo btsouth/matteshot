@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SNAPSHOT, VK_UP,
+    VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SNAPSHOT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
@@ -169,7 +169,7 @@ fn key_action(vk: u16, hover: i32, count: usize, can_share: bool) -> Option<KeyA
     let selected = (count > 0).then(|| (hover.max(0) as usize).min(count - 1));
     match vk {
         v if v == VK_ESCAPE.0 => Some(KeyAction::Cancel),
-        v if v == VK_DELETE.0 || v == VK_BACK.0 => Some(KeyAction::Discard),
+        v if v == VK_DELETE.0 => Some(KeyAction::Discard),
         v if v == VK_RETURN.0 => selected.map(KeyAction::Choose),
         0x54 => selected.map(KeyAction::Tweak), // T
         // S is Share only when this build can actually upload.
@@ -855,7 +855,7 @@ mod tests {
             key_action(VK_DELETE.0, 3, 7, true),
             Some(KeyAction::Discard)
         );
-        assert_eq!(key_action(VK_BACK.0, 3, 7, true), Some(KeyAction::Discard));
+        assert_eq!(key_action(VK_BACK.0, 3, 7, true), None);
         // Up and Down walk a stacked strip the same way Left and Right do.
         assert_eq!(key_action(VK_UP.0, 3, 7, true), Some(KeyAction::Hover(2)));
         assert_eq!(key_action(VK_DOWN.0, 3, 7, true), Some(KeyAction::Hover(4)));
