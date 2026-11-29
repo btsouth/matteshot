@@ -15,8 +15,14 @@ fn log_path() -> Option<PathBuf> {
     dirs::data_local_dir().map(|dir| dir.join("Matteshot").join("matteshot.log"))
 }
 
+/// One log line: paths out, then control characters, then the length cap.
+///
+/// Every line goes through the path scrub, not only the ones a call site
+/// remembered to scrub. Error text formatted with `{error:#}` carries the
+/// full path of whatever file it failed on, and this log is replayed into
+/// the report people are told is safe to paste into a public issue.
 fn clean_event(event: &str) -> String {
-    event
+    without_paths(event)
         .chars()
         .map(|character| {
             if matches!(character, '\r' | '\n' | '\t') {
@@ -27,6 +33,78 @@ fn clean_event(event: &str) -> String {
         })
         .take(500)
         .collect()
+}
+
+/// Drop anything shaped like a local file system path — a drive-letter path,
+/// a UNC path — so a folder or user name never rides along in text that is
+/// pasted into support mail or replayed into the shared support report.
+/// Windows paths contain spaces ("C:\\Users\\John Doe\\…", "Program Files"),
+/// so a space ends the path only when none of the next few words carries
+/// another separator; over-scrubbing a word is fine, leaking a name is not.
+pub fn without_paths(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let word_start = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let drive = word_start
+            && i + 2 < bytes.len()
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/');
+        let unc = word_start && bytes[i..].starts_with(b"\\\\");
+        if drive || unc {
+            out.push_str("<path>");
+            i += if drive { 3 } else { 2 };
+            loop {
+                match bytes.get(i) {
+                    None | Some(b'"' | b'\'' | b',' | b';' | b'\n' | b'\r') => break,
+                    // "x.txt: Access is denied" ends the path; the drive colon
+                    // inside an extended path ("\\\\?\\C:\\Users\\…") does not.
+                    Some(b':') if !separator_follows(bytes, i + 1) => break,
+                    Some(b' ') if !path_continues_after_space(&bytes[i + 1..]) => break,
+                    Some(_) => i += 1,
+                }
+            }
+            continue;
+        }
+        // Advance one whole char, not one byte, so multibyte text survives.
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// After a space inside a suspected path: does one of the next three words
+/// (before any hard delimiter) carry a separator? "John Doe\\AppData" and
+/// "Program Files (x86)\\Matteshot" continue; "shot.png was not found" stops.
+fn separator_follows(bytes: &[u8], at: usize) -> bool {
+    matches!(bytes.get(at), Some(b'\\' | b'/'))
+}
+
+fn path_continues_after_space(rest: &[u8]) -> bool {
+    let mut words = 0;
+    let mut in_word = false;
+    for &byte in rest {
+        match byte {
+            // A colon here is either punctuation or the drive of a *new*
+            // path ("… c.txt to D:\\…"); either way this one is over.
+            b'"' | b'\'' | b',' | b';' | b':' | b'\n' | b'\r' => return false,
+            b' ' => {
+                if in_word {
+                    words += 1;
+                    in_word = false;
+                    if words == 3 {
+                        return false;
+                    }
+                }
+            }
+            b'\\' | b'/' => return true,
+            _ => in_word = true,
+        }
+    }
+    false
 }
 
 pub fn log(event: &str) {
@@ -137,13 +215,27 @@ pub fn log_failure(operation: &'static str, error: &anyhow::Error) {
     ));
 }
 
+/// Where a panic happened, without the build machine's directories.
+///
+/// A panic inside a dependency reports an absolute path into the cargo
+/// registry, which the log's path scrub would reduce to nothing. The last
+/// three components (crate, `src`, file) say where it was and name no one.
+fn panic_location(file: &str, line: u32) -> String {
+    let parts: Vec<&str> = file
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    let tail = parts[parts.len().saturating_sub(3)..].join("/");
+    format!("{tail}:{line}")
+}
+
 pub fn init() {
     log(&format!("app start version={}", env!("CARGO_PKG_VERSION")));
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let location = info
             .location()
-            .map(|location| format!("{}:{}", location.file(), location.line()))
+            .map(|location| panic_location(location.file(), location.line()))
             .unwrap_or_else(|| "unknown".into());
         log(&format!("panic location={location}"));
         previous(info);
@@ -244,6 +336,57 @@ mod tests {
     #[test]
     fn event_cleanup_keeps_the_log_one_line() {
         assert_eq!(clean_event("one\r\ntwo\tthree"), "one  two three");
+    }
+
+    #[test]
+    fn a_logged_error_never_carries_a_file_path() {
+        // What the export validator's error looked like when the partial
+        // vanished: the full path of a file under the user's profile, in a
+        // log the report promises holds no account name or save path.
+        let line = clean_event(
+            "export validation unavailable: read video metadata for C:\\Users\\Jane Doe\\Videos\\Matteshot\\clip 2026-11-29.mp4.partial: The system cannot find the file specified. (os error 2); partial kept for recovery on the next start",
+        );
+        assert!(!line.contains("Jane"), "{line}");
+        assert!(!line.contains("Users"), "{line}");
+        assert!(!line.contains("clip"), "{line}");
+        assert!(line.starts_with("export validation unavailable: read video metadata for <path>"));
+        // The part that helps diagnose it is still there.
+        assert!(line.contains("The system cannot find the file specified. (os error 2)"));
+        assert!(line.ends_with("partial kept for recovery on the next start"));
+
+        let unc = clean_event("staged installer re-check failed: open \\\\nas\\home\\tyler\\setup.exe: Access is denied.");
+        assert!(!unc.contains("tyler") && !unc.contains("nas"), "{unc}");
+        assert!(unc.contains("Access is denied."));
+    }
+
+    #[test]
+    fn ordinary_lifecycle_lines_are_logged_unchanged() {
+        for line in [
+            "app start version=0.21.1",
+            "overlay visible freeze_ms=41 total_ms=77",
+            "recording start target=window audio=system gif=false fps=30",
+            "failure operation=capture kind=access-denied",
+            "late recording finalized and published as Recording 2026-11-29 12:30:05.mp4",
+            "panic location=src/main.rs:812",
+        ] {
+            assert_eq!(clean_event(line), line);
+        }
+    }
+
+    #[test]
+    fn a_panic_location_keeps_the_file_and_drops_the_build_machine() {
+        assert_eq!(panic_location("src\\overlay.rs", 120), "src/overlay.rs:120");
+        assert_eq!(panic_location("src/main.rs", 7), "src/main.rs:7");
+        let registry = panic_location(
+            "C:\\Users\\runneradmin\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\image-0.25.6\\src\\lib.rs",
+            44,
+        );
+        assert_eq!(registry, "image-0.25.6/src/lib.rs:44");
+        // And what is left passes through the log's scrub intact.
+        assert_eq!(
+            clean_event(&format!("panic location={registry}")),
+            "panic location=image-0.25.6/src/lib.rs:44"
+        );
     }
 
     #[test]

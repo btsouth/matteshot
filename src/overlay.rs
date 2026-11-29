@@ -3,7 +3,7 @@
 //! bounds), dragging selects a region with a live size readout. Click picks
 //! a window, drag picks a region, Esc cancels.
 
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use image::RgbaImage;
@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Gdi::{
     PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, SetFocus, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
     GetClassNameW, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW,
@@ -41,15 +41,75 @@ const WHITE: COLORREF = COLORREF(0x00FFFFFF);
 
 const DRAG_THRESHOLD: i32 = 6;
 
-/// Width reserved for the delay chip's dropdown caret, reserved out of the
-/// chip's own measured width so the caret never crowds the label.
-const DELAY_CARET_W: i32 = 22;
+/// Toolbar measurements in device pixels.
+///
+/// The process is per-monitor DPI aware, so Windows scales nothing for it.
+/// Left as raw pixels, the toolbar rendered at half its intended size on a
+/// 200% display. Everything is measured for the monitor the toolbar opens on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ToolbarMetrics {
+    /// Character height for the toolbar font.
+    font_px: i32,
+    btn_pad: i32,
+    btn_gap: i32,
+    pill_pad: i32,
+    /// Width reserved for the delay chip's dropdown caret, reserved out of
+    /// the chip's own measured width so the caret never crowds the label.
+    caret_w: i32,
+    /// Added to the text height to get a button's height.
+    btn_extra_h: i32,
+    /// Gap between the top of the monitor and the toolbar.
+    top_offset: i32,
+    pill_radius: i32,
+    btn_radius: i32,
+    list_radius: i32,
+    row_radius: i32,
+    /// Gap between the delay chip and its list.
+    list_gap: i32,
+    row_inset_x: i32,
+    row_inset_y: i32,
+    /// Offset of the size readout from the drag corner, and the room kept
+    /// for it at the right and bottom edges.
+    readout_offset: i32,
+    readout_w: i32,
+    readout_h: i32,
+}
+
+fn toolbar_metrics(scale: f32) -> ToolbarMetrics {
+    let sc = |value: i32| crate::dpi::px(value, scale);
+    ToolbarMetrics {
+        font_px: sc(15),
+        btn_pad: sc(16),
+        btn_gap: sc(6),
+        pill_pad: sc(9),
+        caret_w: sc(22),
+        btn_extra_h: sc(12),
+        top_offset: sc(26),
+        pill_radius: sc(20),
+        btn_radius: sc(12),
+        list_radius: sc(10),
+        row_radius: sc(8),
+        list_gap: sc(6),
+        row_inset_x: sc(3),
+        row_inset_y: sc(2),
+        readout_offset: sc(14),
+        readout_w: sc(90),
+        readout_h: sc(24),
+    }
+}
 
 // The frozen overlay is modal even when Windows rejects a foreground request
 // (common immediately after a tray menu closes). Route keyboard input directly
 // to it and suppress delivery to the previously focused application.
 static OVERLAY_KEY_TARGET: AtomicIsize = AtomicIsize::new(0);
 static OVERLAY_KEYS_DOWN: AtomicU32 = AtomicU32::new(0);
+/// Virtual keys whose key-down the guard swallowed, one bit each.
+static OVERLAY_SWALLOWED: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
 
 fn shortcut_bit(vk: u32) -> Option<u32> {
     match vk as u16 {
@@ -67,6 +127,58 @@ fn shortcut_bit(vk: u32) -> Option<u32> {
     }
 }
 
+/// What the keyboard guard does with one key event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyVerdict {
+    /// Keep the event from Windows and the focused app.
+    Swallow,
+    /// Hand it to the next hook untouched.
+    Pass,
+}
+
+/// Decide one key event for the guard.
+///
+/// `swallowed` is a bitset of virtual keys whose key-down this guard kept
+/// from Windows. A key-up is swallowed only when its key-down was: Windows
+/// updates its key state from the events it is allowed to see, so swallowing
+/// the release of a key it saw go down (Alt or Win held while PrtScn was
+/// pressed) leaves that key logically stuck after the overlay closes.
+///
+/// `was_down` is what Windows believed about this key before the event. A
+/// key-down for a key Windows already has down, which this guard never
+/// swallowed, is the auto-repeat of a key held since before the overlay
+/// opened. It passes too, or its release would be recorded as ours and eaten.
+fn key_verdict(swallowed: &mut [u64; 4], vk: u32, is_up: bool, was_down: bool) -> KeyVerdict {
+    let Some(word) = swallowed.get_mut((vk / 64) as usize) else {
+        return KeyVerdict::Pass;
+    };
+    let mask = 1u64 << (vk % 64);
+    let ours = *word & mask != 0;
+    if is_up {
+        *word &= !mask;
+        return if ours {
+            KeyVerdict::Swallow
+        } else {
+            KeyVerdict::Pass
+        };
+    }
+    if was_down && !ours {
+        return KeyVerdict::Pass;
+    }
+    *word |= mask;
+    KeyVerdict::Swallow
+}
+
+fn load_swallowed() -> [u64; 4] {
+    std::array::from_fn(|i| OVERLAY_SWALLOWED[i].load(Ordering::SeqCst))
+}
+
+fn store_swallowed(set: [u64; 4]) {
+    for (slot, word) in OVERLAY_SWALLOWED.iter().zip(set) {
+        slot.store(word, Ordering::SeqCst);
+    }
+}
+
 unsafe extern "system" fn overlay_keyboard_hook(
     code: i32,
     wparam: WPARAM,
@@ -74,31 +186,39 @@ unsafe extern "system" fn overlay_keyboard_hook(
 ) -> LRESULT {
     let target = OVERLAY_KEY_TARGET.load(Ordering::SeqCst);
     if code == HC_ACTION as i32 && target != 0 {
-        match wparam.0 as u32 {
-            WM_KEYDOWN | WM_SYSKEYDOWN => {
-                let key = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-                if let Some(bit) = shortcut_bit(key.vkCode) {
-                    let mask = 1u32 << bit;
-                    if OVERLAY_KEYS_DOWN.fetch_or(mask, Ordering::SeqCst) & mask == 0 {
-                        let hwnd = HWND(target as *mut _);
-                        let _ = PostMessageW(
-                            Some(hwnd),
-                            WM_KEYDOWN,
-                            WPARAM(key.vkCode as usize),
-                            LPARAM(0),
-                        );
-                    }
-                }
-                return LRESULT(1);
+        let is_up = match wparam.0 as u32 {
+            WM_KEYDOWN | WM_SYSKEYDOWN => Some(false),
+            WM_KEYUP | WM_SYSKEYUP => Some(true),
+            _ => None,
+        };
+        if let Some(is_up) = is_up {
+            let key = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            // A low-level hook runs before Windows updates its own state for
+            // the key, so this is the state from before this event.
+            let was_down = GetAsyncKeyState(key.vkCode as i32) as u16 & 0x8000 != 0;
+            // The hook only ever runs on the overlay's thread, so the
+            // load-then-store cannot race another writer.
+            let mut swallowed = load_swallowed();
+            let verdict = key_verdict(&mut swallowed, key.vkCode, is_up, was_down);
+            store_swallowed(swallowed);
+            if verdict == KeyVerdict::Pass {
+                return CallNextHookEx(None, code, wparam, lparam);
             }
-            WM_KEYUP | WM_SYSKEYUP => {
-                let key = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-                if let Some(bit) = shortcut_bit(key.vkCode) {
-                    OVERLAY_KEYS_DOWN.fetch_and(!(1u32 << bit), Ordering::SeqCst);
+            if let Some(bit) = shortcut_bit(key.vkCode) {
+                let mask = 1u32 << bit;
+                if is_up {
+                    OVERLAY_KEYS_DOWN.fetch_and(!mask, Ordering::SeqCst);
+                } else if OVERLAY_KEYS_DOWN.fetch_or(mask, Ordering::SeqCst) & mask == 0 {
+                    let hwnd = HWND(target as *mut _);
+                    let _ = PostMessageW(
+                        Some(hwnd),
+                        WM_KEYDOWN,
+                        WPARAM(key.vkCode as usize),
+                        LPARAM(0),
+                    );
                 }
-                return LRESULT(1);
             }
-            _ => {}
+            return LRESULT(1);
         }
     }
     CallNextHookEx(None, code, wparam, lparam)
@@ -107,9 +227,13 @@ unsafe extern "system" fn overlay_keyboard_hook(
 pub enum Selection {
     /// Live WGC of `hwnd` when possible; `frozen` is the freeze-frame crop
     /// under the highlight and is used whenever WGC rejects the window.
+    /// `delayed` says the overlay was the reopen after a countdown, where the
+    /// freeze is the capture: the menu or tooltip it waited for is in the
+    /// frozen crop and gone from the live window.
     Window {
         hwnd: HWND,
         frozen: RgbaImage,
+        delayed: bool,
     },
     Region(RgbaImage),
     /// Close the overlay, count down, and open it again. The freeze happens
@@ -211,14 +335,15 @@ fn delay_caret_rect(button_rect: RECT, caret_w: i32) -> RECT {
 fn delay_list_rects(
     anchor: RECT,
     item_h: i32,
+    gap: i32,
     choices: &[u32],
     open_below: bool,
 ) -> Vec<(RECT, u32)> {
     let list_h = item_h * choices.len() as i32;
     let mut top = if open_below {
-        anchor.bottom + 6
+        anchor.bottom + gap
     } else {
-        anchor.top - 6 - list_h
+        anchor.top - gap - list_h
     };
     let mut items = Vec::with_capacity(choices.len());
     for &seconds in choices {
@@ -275,9 +400,10 @@ struct State {
     recording: bool,
     /// Scroll mode armed: selections start a scrolling capture.
     scrolling: bool,
-    /// This overlay is the second half of a delayed capture. Purely a hint:
-    /// the delay chip stays lit so the reopen reads as a continuation rather
-    /// than the overlay having bounced back for no reason.
+    /// This overlay is the second half of a delayed capture. The delay chip
+    /// stays lit so the reopen reads as a continuation rather than the
+    /// overlay having bounced back for no reason, and a window pick keeps
+    /// the frozen pixels instead of capturing the window again.
     delayed: bool,
     /// The delay the chip currently reads and would arm. Only changes when
     /// the in-overlay list picks a different one; picking arms immediately,
@@ -286,6 +412,8 @@ struct State {
     /// Toolbar button height, kept for laying out the delay list's rows to
     /// match without re-measuring text.
     btn_h: i32,
+    /// Toolbar measurements for the monitor it opened on.
+    metrics: ToolbarMetrics,
     delay_list_open: bool,
     delay_list: Vec<(RECT, u32)>,
     delay_list_hover: i32,
@@ -416,7 +544,16 @@ unsafe fn draw_toolbar(hdc: HDC, state: &State) {
     let pen = CreatePen(PS_SOLID, 1, state.theme.chip_line);
     let old_brush = SelectObject(hdc, brush.into());
     let old_pen = SelectObject(hdc, pen.into());
-    let _ = RoundRect(hdc, pill.left, pill.top, pill.right, pill.bottom, 20, 20);
+    let radius = state.metrics.pill_radius;
+    let _ = RoundRect(
+        hdc,
+        pill.left,
+        pill.top,
+        pill.right,
+        pill.bottom,
+        radius,
+        radius,
+    );
     SelectObject(hdc, old_brush);
     SelectObject(hdc, old_pen);
     let _ = DeleteObject(brush.into());
@@ -445,8 +582,8 @@ unsafe fn draw_toolbar(hdc: HDC, state: &State) {
                 b.rect.top,
                 b.rect.right,
                 b.rect.bottom,
-                12,
-                12,
+                state.metrics.btn_radius,
+                state.metrics.btn_radius,
             );
             SelectObject(hdc, ob);
             SelectObject(hdc, op);
@@ -525,8 +662,8 @@ unsafe fn draw_delay_list(hdc: HDC, state: &State) {
         panel.top,
         panel.right,
         panel.bottom,
-        10,
-        10,
+        state.metrics.list_radius,
+        state.metrics.list_radius,
     );
     SelectObject(hdc, old_brush);
     SelectObject(hdc, old_pen);
@@ -553,12 +690,12 @@ unsafe fn draw_delay_list(hdc: HDC, state: &State) {
             let op = SelectObject(hdc, nopen.into());
             let _ = RoundRect(
                 hdc,
-                rect.left + 3,
-                rect.top + 2,
-                rect.right - 3,
-                rect.bottom - 2,
-                8,
-                8,
+                rect.left + state.metrics.row_inset_x,
+                rect.top + state.metrics.row_inset_y,
+                rect.right - state.metrics.row_inset_x,
+                rect.bottom - state.metrics.row_inset_y,
+                state.metrics.row_radius,
+                state.metrics.row_radius,
             );
             SelectObject(hdc, ob);
             SelectObject(hdc, op);
@@ -630,9 +767,10 @@ unsafe fn paint(hdc: HDC, state: &State) {
         SetBkMode(hdc, OPAQUE);
         SetBkColor(hdc, state.theme.panel);
         SetTextColor(hdc, state.theme.text);
+        let m = state.metrics;
         let (tx, ty) = (
-            (to.x + 14).min(state.width - 90),
-            (to.y + 14).min(state.height - 24),
+            (to.x + m.readout_offset).min(state.width - m.readout_w),
+            (to.y + m.readout_offset).min(state.height - m.readout_h),
         );
         let _ = TextOutW(hdc, tx, ty, &label);
     } else if let Some(i) = state.hover {
@@ -726,8 +864,10 @@ unsafe fn open_delay_list(hwnd: HWND, state: &mut State) {
         .iter()
         .find(|m| in_rect(m, anchor.left, anchor.top))
         .map_or(state.height, |m| m.bottom);
-    let open_below = anchor.bottom + 6 + list_h <= mon_bottom;
-    state.delay_list = delay_list_rects(anchor, state.btn_h, &crate::delay::CHOICES, open_below);
+    let gap = state.metrics.list_gap;
+    let open_below = anchor.bottom + gap + list_h <= mon_bottom;
+    state.delay_list =
+        delay_list_rects(anchor, state.btn_h, gap, &crate::delay::CHOICES, open_below);
     state.delay_list_open = true;
     state.delay_list_hover = -1;
     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1026,12 +1166,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                     // hosted/layered surfaces (and anything
                                     // CreateForWindow rejects) must not error.
                                     let frozen = crop_frozen(&state.frozen, state.windows[i].rect);
+                                    let delayed = state.delayed;
                                     finish(
                                         hwnd,
                                         state,
                                         Some(Selection::Window {
                                             hwnd: target,
                                             frozen,
+                                            delayed,
                                         }),
                                     )
                                 }
@@ -1397,8 +1539,14 @@ pub fn select(delayed: bool, delay_secs: u32) -> Result<Option<(Selection, HMONI
         let screen_dc = windows::Win32::Graphics::Gdi::GetDC(None);
         let (dim_dc, dim_bmp, bright_dc, bright_bmp) = make_layers(screen_dc, &frozen);
 
+        // Toolbar lives on the monitor the cursor is on, and is measured in
+        // that monitor's scale.
+        let mut cursor = POINT::default();
+        let _ = GetCursorPos(&mut cursor);
+        let metrics = toolbar_metrics(crate::dpi::scale_for_point(cursor));
+
         let font = CreateFontW(
-            -15,
+            -metrics.font_px,
             0,
             0,
             0,
@@ -1428,9 +1576,7 @@ pub fn select(delayed: bool, delay_secs: u32) -> Result<Option<(Selection, HMONI
             (delay_label.as_str(), Btn::Delay),
             ("\u{2715}", Btn::Close),
         ];
-        const BTN_PAD: i32 = 16;
-        const BTN_GAP: i32 = 6;
-        const PILL_PAD: i32 = 9;
+        let (btn_pad, btn_gap, pill_pad) = (metrics.btn_pad, metrics.btn_gap, metrics.pill_pad);
         // Sized against "10s", the widest choice, rather than whatever is
         // currently armed — otherwise the chip (and every button after it)
         // would shift width between captures as the delay changes.
@@ -1445,9 +1591,9 @@ pub fn select(delayed: bool, delay_secs: u32) -> Result<Option<(Selection, HMONI
             };
             let mut rc = RECT::default();
             DrawTextW(screen_dc, &mut t, &mut rc, DT_CALCRECT | DT_SINGLELINE);
-            let mut w = rc.right - rc.left + BTN_PAD * 2;
+            let mut w = rc.right - rc.left + btn_pad * 2;
             if *btn == Btn::Delay {
-                w += DELAY_CARET_W;
+                w += metrics.caret_w;
             }
             sizes.push(w);
             text_h = text_h.max(rc.bottom - rc.top);
@@ -1455,12 +1601,9 @@ pub fn select(delayed: bool, delay_secs: u32) -> Result<Option<(Selection, HMONI
         SelectObject(screen_dc, old_font);
         windows::Win32::Graphics::Gdi::ReleaseDC(None, screen_dc);
 
-        let btn_h = text_h + 12;
+        let btn_h = text_h + metrics.btn_extra_h;
         let total_w: i32 =
-            sizes.iter().sum::<i32>() + BTN_GAP * (specs.len() as i32 - 1) + PILL_PAD * 2;
-        // Toolbar lives on the monitor the cursor is on.
-        let mut cursor = POINT::default();
-        let _ = GetCursorPos(&mut cursor);
+            sizes.iter().sum::<i32>() + btn_gap * (specs.len() as i32 - 1) + pill_pad * 2;
         let (cx, cy) = (cursor.x - vleft, cursor.y - vtop);
         let cur_mon = local_monitors
             .iter()
@@ -1468,24 +1611,24 @@ pub fn select(delayed: bool, delay_secs: u32) -> Result<Option<(Selection, HMONI
             .copied()
             .unwrap_or(local_monitors[0]);
         let pill_left = cur_mon.left + (cur_mon.right - cur_mon.left - total_w) / 2;
-        let pill_top = cur_mon.top + 26;
+        let pill_top = cur_mon.top + metrics.top_offset;
         let toolbar_rect = RECT {
             left: pill_left,
             top: pill_top,
             right: pill_left + total_w,
-            bottom: pill_top + btn_h + PILL_PAD * 2,
+            bottom: pill_top + btn_h + pill_pad * 2,
         };
         let mut buttons = Vec::new();
-        let mut bx = pill_left + PILL_PAD;
+        let mut bx = pill_left + pill_pad;
         for ((label, btn), w) in specs.iter().zip(&sizes) {
             let rect = RECT {
                 left: bx,
-                top: pill_top + PILL_PAD,
+                top: pill_top + pill_pad,
                 right: bx + w,
-                bottom: pill_top + PILL_PAD + btn_h,
+                bottom: pill_top + pill_pad + btn_h,
             };
             let caret_rect = if *btn == Btn::Delay {
-                delay_caret_rect(rect, DELAY_CARET_W)
+                delay_caret_rect(rect, metrics.caret_w)
             } else {
                 RECT::default()
             };
@@ -1495,7 +1638,7 @@ pub fn select(delayed: bool, delay_secs: u32) -> Result<Option<(Selection, HMONI
                 label: wide(label),
                 caret_rect,
             });
-            bx += w + BTN_GAP;
+            bx += w + btn_gap;
         }
 
         let mut state = Box::new(State {
@@ -1528,6 +1671,7 @@ pub fn select(delayed: bool, delay_secs: u32) -> Result<Option<(Selection, HMONI
             scrolling: false,
             delay_secs: crate::delay::sanitize(delay_secs),
             btn_h,
+            metrics,
             delay_list_open: false,
             delay_list: Vec::new(),
             delay_list_hover: -1,
@@ -1549,6 +1693,7 @@ pub fn select(delayed: bool, delay_secs: u32) -> Result<Option<(Selection, HMONI
         )?;
         OVERLAY_KEY_TARGET.store(hwnd.0 as isize, Ordering::SeqCst);
         OVERLAY_KEYS_DOWN.store(0, Ordering::SeqCst);
+        store_swallowed([0; 4]);
         let keyboard_hook = SetWindowsHookExW(
             WH_KEYBOARD_LL,
             Some(overlay_keyboard_hook),
@@ -1588,6 +1733,7 @@ pub fn select(delayed: bool, delay_secs: u32) -> Result<Option<(Selection, HMONI
         }
         OVERLAY_KEY_TARGET.store(0, Ordering::SeqCst);
         OVERLAY_KEYS_DOWN.store(0, Ordering::SeqCst);
+        store_swallowed([0; 4]);
         if let Some(hook) = keyboard_hook {
             let _ = UnhookWindowsHookEx(hook);
         }
@@ -1614,9 +1760,153 @@ pub fn select(delayed: bool, delay_secs: u32) -> Result<Option<(Selection, HMONI
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_to_overlay, delay_caret_rect, delay_list_rects, shortcut_bit, shortcut_button,
-        write_overlay_layers, Btn, RECT,
+        clamp_to_overlay, delay_caret_rect, delay_list_rects, key_verdict, shortcut_bit,
+        shortcut_button, toolbar_metrics, write_overlay_layers, Btn, KeyVerdict, RECT,
     };
+
+    #[test]
+    fn the_toolbar_keeps_its_design_size_at_100_percent() {
+        let m = toolbar_metrics(1.0);
+        assert_eq!(
+            (m.font_px, m.btn_pad, m.btn_gap, m.pill_pad, m.caret_w),
+            (15, 16, 6, 9, 22)
+        );
+        assert_eq!((m.btn_extra_h, m.top_offset, m.list_gap), (12, 26, 6));
+        assert_eq!(
+            (m.pill_radius, m.btn_radius, m.list_radius, m.row_radius),
+            (20, 12, 10, 8)
+        );
+        assert_eq!((m.readout_offset, m.readout_w, m.readout_h), (14, 90, 24));
+    }
+
+    #[test]
+    fn the_toolbar_grows_with_the_monitor_scale() {
+        // The process is per-monitor aware, so nothing scales this for us:
+        // at raw pixels a 200% display drew the toolbar at half size.
+        let (base, double) = (toolbar_metrics(1.0), toolbar_metrics(2.0));
+        assert_eq!(double.font_px, base.font_px * 2);
+        assert_eq!(double.btn_pad, base.btn_pad * 2);
+        assert_eq!(double.btn_gap, base.btn_gap * 2);
+        assert_eq!(double.pill_pad, base.pill_pad * 2);
+        assert_eq!(double.caret_w, base.caret_w * 2);
+        assert_eq!(double.btn_extra_h, base.btn_extra_h * 2);
+        assert_eq!(double.top_offset, base.top_offset * 2);
+        assert_eq!(double.list_gap, base.list_gap * 2);
+        assert_eq!(double.readout_w, base.readout_w * 2);
+        let mid = toolbar_metrics(1.5);
+        assert_eq!((mid.font_px, mid.btn_pad, mid.caret_w), (23, 24, 33));
+    }
+
+    const VK_ALT: u32 = 0x12;
+    const VK_LWIN: u32 = 0x5B;
+    const VK_S: u32 = 0x53;
+
+    #[test]
+    fn a_modifier_held_before_the_overlay_opened_is_released_to_windows() {
+        // Alt+PrtScn, Win+PrtScn: Windows saw the modifier go down. If the
+        // guard ate its release the key would stay logically down and the
+        // next letter typed would run a Win or Alt shortcut.
+        for vk in [VK_ALT, VK_LWIN, 0x11, 0x10, 0xA4, 0x5C] {
+            let mut swallowed = [0u64; 4];
+            assert_eq!(
+                key_verdict(&mut swallowed, vk, true, true),
+                KeyVerdict::Pass,
+                "vk {vk:#x}"
+            );
+            assert_eq!(swallowed, [0u64; 4]);
+        }
+    }
+
+    #[test]
+    fn auto_repeat_of_a_key_held_before_the_overlay_never_claims_its_release() {
+        // Holding Alt keeps sending key-downs. Windows already has the key
+        // down, so those repeats are not ours and neither is the release.
+        let mut swallowed = [0u64; 4];
+        for _ in 0..5 {
+            assert_eq!(
+                key_verdict(&mut swallowed, VK_ALT, false, true),
+                KeyVerdict::Pass
+            );
+        }
+        assert_eq!(swallowed, [0u64; 4]);
+        assert_eq!(
+            key_verdict(&mut swallowed, VK_ALT, true, true),
+            KeyVerdict::Pass
+        );
+    }
+
+    #[test]
+    fn a_key_pressed_while_the_overlay_is_open_is_swallowed_with_its_release() {
+        // The overlay is modal: a fresh press must not reach the app behind
+        // it, and neither must the release, or that app sees a stray key-up.
+        let mut swallowed = [0u64; 4];
+        assert_eq!(
+            key_verdict(&mut swallowed, VK_S, false, false),
+            KeyVerdict::Swallow
+        );
+        // Windows never saw the press, so its repeats still report "up".
+        assert_eq!(
+            key_verdict(&mut swallowed, VK_S, false, false),
+            KeyVerdict::Swallow
+        );
+        assert_eq!(
+            key_verdict(&mut swallowed, VK_S, true, false),
+            KeyVerdict::Swallow
+        );
+        // The release is consumed exactly once.
+        assert_eq!(swallowed, [0u64; 4]);
+        assert_eq!(
+            key_verdict(&mut swallowed, VK_S, true, false),
+            KeyVerdict::Pass
+        );
+    }
+
+    #[test]
+    fn a_held_key_released_and_pressed_again_becomes_the_overlays() {
+        let mut swallowed = [0u64; 4];
+        assert_eq!(
+            key_verdict(&mut swallowed, VK_LWIN, true, true),
+            KeyVerdict::Pass
+        );
+        assert_eq!(
+            key_verdict(&mut swallowed, VK_LWIN, false, false),
+            KeyVerdict::Swallow
+        );
+        assert_eq!(
+            key_verdict(&mut swallowed, VK_LWIN, true, false),
+            KeyVerdict::Swallow
+        );
+    }
+
+    #[test]
+    fn keys_are_tracked_independently_across_the_whole_virtual_key_range() {
+        let mut swallowed = [0u64; 4];
+        for vk in [0x08u32, 0x41, 0x7B, 0xBE, 0xFE] {
+            assert_eq!(
+                key_verdict(&mut swallowed, vk, false, false),
+                KeyVerdict::Swallow
+            );
+        }
+        // An unrelated key's release is not ours just because others are.
+        assert_eq!(
+            key_verdict(&mut swallowed, VK_ALT, true, true),
+            KeyVerdict::Pass
+        );
+        for vk in [0x08u32, 0x41, 0x7B, 0xBE, 0xFE] {
+            assert_eq!(
+                key_verdict(&mut swallowed, vk, true, false),
+                KeyVerdict::Swallow,
+                "vk {vk:#x}"
+            );
+        }
+        assert_eq!(swallowed, [0u64; 4]);
+        // Out-of-range codes are never claimed.
+        assert_eq!(
+            key_verdict(&mut swallowed, 0x100, false, false),
+            KeyVerdict::Pass
+        );
+        assert_eq!(swallowed, [0u64; 4]);
+    }
 
     #[test]
     fn window_rects_land_in_overlay_space_and_never_escape_it() {
@@ -1785,7 +2075,7 @@ mod tests {
             right: 160,
             bottom: 80,
         };
-        let items = delay_list_rects(anchor, 24, &crate::delay::CHOICES, true);
+        let items = delay_list_rects(anchor, 24, 6, &crate::delay::CHOICES, true);
 
         assert_eq!(items.len(), crate::delay::CHOICES.len());
         assert!(
@@ -1816,7 +2106,7 @@ mod tests {
             right: 160,
             bottom: 80,
         };
-        let items = delay_list_rects(anchor, 24, &crate::delay::CHOICES, false);
+        let items = delay_list_rects(anchor, 24, 6, &crate::delay::CHOICES, false);
 
         assert_eq!(items.len(), crate::delay::CHOICES.len());
         assert!(

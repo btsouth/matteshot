@@ -161,6 +161,9 @@ fn dispose_export_partial(temporary: &std::path::Path, error: ExportCleanup) -> 
                 format!("validate export: {error:#}")
             }
             crate::trim::ValidationFault::Unavailable => {
+                // The error names what failed, never where: the validator
+                // adds no path, and the log scrubs any that an OS message
+                // carries.
                 crate::diagnostics::log(&format!(
                     "export validation unavailable: {error:#}; partial kept for recovery on the next start"
                 ));

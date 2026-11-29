@@ -35,10 +35,61 @@ struct UiState {
     theme: crate::theme::Theme,
     font: HFONT,
     font_small: HFONT,
-    stop_rect: RECT,
+    layout: PillLayout,
     hover: bool,
+}
+
+/// Recording pill measurements in device pixels for one monitor scale.
+///
+/// The process is per-monitor DPI aware, so Windows scales nothing for it:
+/// at raw pixels the pill and its Stop button were half size on a 200%
+/// display, which is a small target to hit while a recording runs.
+#[derive(Clone, Copy, Debug)]
+struct PillLayout {
     width: i32,
     height: i32,
+    font_px: i32,
+    font_small_px: i32,
+    /// The red recording dot.
+    dot: RECT,
+    /// Left and right edges of the elapsed-time text.
+    time_left: i32,
+    time_right: i32,
+    stop_rect: RECT,
+    /// Gap between Stop and the shortcut hint, and the hint's right margin.
+    hint_gap: i32,
+    hint_margin: i32,
+    /// Gap between the pill and the bottom of the work area.
+    bottom_offset: i32,
+}
+
+fn pill_layout(scale: f32) -> PillLayout {
+    let sc = |value: i32| crate::dpi::px(value, scale);
+    let (width, height) = (sc(260), sc(40));
+    let cy = height / 2;
+    PillLayout {
+        width,
+        height,
+        font_px: sc(16),
+        font_small_px: sc(13),
+        dot: RECT {
+            left: sc(14),
+            top: cy - sc(5),
+            right: sc(24),
+            bottom: cy + sc(5),
+        },
+        time_left: sc(34),
+        time_right: sc(104),
+        stop_rect: RECT {
+            left: sc(108),
+            top: sc(7),
+            right: sc(166),
+            bottom: height - sc(7),
+        },
+        hint_gap: sc(10),
+        hint_margin: sc(8),
+        bottom_offset: sc(24),
+    }
 }
 
 unsafe fn state_of(hwnd: HWND) -> Option<&'static mut UiState> {
@@ -51,14 +102,15 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 unsafe fn paint(hdc: HDC, state: &UiState) {
+    let layout = state.layout;
     let bg = CreateSolidBrush(state.theme.panel);
     FillRect(
         hdc,
         &RECT {
             left: 0,
             top: 0,
-            right: state.width,
-            bottom: state.height,
+            right: layout.width,
+            bottom: layout.height,
         },
         bg,
     );
@@ -67,17 +119,7 @@ unsafe fn paint(hdc: HDC, state: &UiState) {
 
     // Red dot.
     let dot = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x004444EF));
-    let cy = state.height / 2;
-    FillRect(
-        hdc,
-        &RECT {
-            left: 14,
-            top: cy - 5,
-            right: 24,
-            bottom: cy + 5,
-        },
-        dot,
-    );
+    FillRect(hdc, &layout.dot, dot);
     let _ = DeleteObject(dot.into());
 
     let secs = state.progress.started.elapsed().as_secs();
@@ -86,10 +128,10 @@ unsafe fn paint(hdc: HDC, state: &UiState) {
     SetTextColor(hdc, state.theme.text);
     let mut t = wide(&label);
     let mut rc = RECT {
-        left: 34,
+        left: layout.time_left,
         top: 0,
-        right: 104,
-        bottom: state.height,
+        right: layout.time_right,
+        bottom: layout.height,
     };
     DrawTextW(hdc, &mut t, &mut rc, DT_SINGLELINE | DT_VCENTER);
 
@@ -99,7 +141,7 @@ unsafe fn paint(hdc: HDC, state: &UiState) {
     } else {
         state.theme.chip
     });
-    FillRect(hdc, &state.stop_rect, fill);
+    FillRect(hdc, &layout.stop_rect, fill);
     let _ = DeleteObject(fill.into());
     SelectObject(hdc, state.font_small.into());
     SetTextColor(
@@ -111,17 +153,17 @@ unsafe fn paint(hdc: HDC, state: &UiState) {
         },
     );
     let mut s = wide("Stop");
-    let mut sr = state.stop_rect;
+    let mut sr = layout.stop_rect;
     DrawTextW(hdc, &mut s, &mut sr, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
 
     SelectObject(hdc, state.font_small.into());
     SetTextColor(hdc, state.theme.faint);
     let mut h = wide("Ctrl+Shift+R");
     let mut hr = RECT {
-        left: state.stop_rect.right + 10,
+        left: layout.stop_rect.right + layout.hint_gap,
         top: 0,
-        right: state.width - 8,
-        bottom: state.height,
+        right: layout.width - layout.hint_margin,
+        bottom: layout.height,
     };
     DrawTextW(hdc, &mut h, &mut hr, DT_SINGLELINE | DT_VCENTER);
 }
@@ -146,7 +188,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
                 };
                 let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
-                let r = state.stop_rect;
+                let r = state.layout.stop_rect;
                 if pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom {
                     return res;
                 }
@@ -179,7 +221,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     (lparam.0 & 0xFFFF) as i16 as i32,
                     ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
                 );
-                let r = state.stop_rect;
+                let r = state.layout.stop_rect;
                 let hot = x >= r.left && x < r.right && y >= r.top && y < r.bottom;
                 if hot != state.hover {
                     state.hover = hot;
@@ -227,22 +269,23 @@ unsafe fn make_font(h: i32, weight: i32) -> HFONT {
 
 /// Show the pill and pump messages until the user stops.
 pub fn run(progress: Arc<Progress>, target: Target) -> Result<()> {
-    let (cw, ch) = (260, 40);
+    // Bottom-center of the monitor being recorded, in that monitor's scale.
+    let anchor = match target {
+        Target::Window(h) => unsafe {
+            MonitorFromWindow(HWND(h as *mut _), MONITOR_DEFAULTTOPRIMARY)
+        },
+        Target::Region(_, m) => windows::Win32::Graphics::Gdi::HMONITOR(m as *mut _),
+    };
+    let layout = pill_layout(crate::dpi::scale_for_monitor(anchor));
+    let (cw, ch) = (layout.width, layout.height);
     let theme = crate::theme::current();
     let mut state = Box::new(UiState {
         progress,
         theme,
-        font: unsafe { make_font(-16, 600) },
-        font_small: unsafe { make_font(-13, 400) },
-        stop_rect: RECT {
-            left: 108,
-            top: 7,
-            right: 166,
-            bottom: ch - 7,
-        },
+        font: unsafe { make_font(-layout.font_px, 600) },
+        font_small: unsafe { make_font(-layout.font_small_px, 400) },
+        layout,
         hover: false,
-        width: cw,
-        height: ch,
     });
 
     unsafe {
@@ -257,18 +300,13 @@ pub fn run(progress: Arc<Progress>, target: Target) -> Result<()> {
         };
         RegisterClassW(&class);
 
-        // Bottom-center of the monitor being recorded.
-        let anchor = match target {
-            Target::Window(h) => MonitorFromWindow(HWND(h as *mut _), MONITOR_DEFAULTTOPRIMARY),
-            Target::Region(_, m) => windows::Win32::Graphics::Gdi::HMONITOR(m as *mut _),
-        };
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
         let _ = GetMonitorInfoW(anchor, &mut mi);
         let x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - cw) / 2;
-        let y = mi.rcWork.bottom - ch - 24;
+        let y = mi.rcWork.bottom - ch - layout.bottom_offset;
 
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -310,4 +348,59 @@ pub fn run(progress: Arc<Progress>, target: Target) -> Result<()> {
         let _ = DeleteObject(state.font_small.into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pill_layout;
+
+    #[test]
+    fn the_pill_keeps_its_design_size_at_100_percent() {
+        let l = pill_layout(1.0);
+        assert_eq!((l.width, l.height), (260, 40));
+        assert_eq!((l.font_px, l.font_small_px), (16, 13));
+        assert_eq!(
+            (
+                l.stop_rect.left,
+                l.stop_rect.top,
+                l.stop_rect.right,
+                l.stop_rect.bottom
+            ),
+            (108, 7, 166, 33)
+        );
+        assert_eq!(
+            (l.dot.left, l.dot.top, l.dot.right, l.dot.bottom),
+            (14, 15, 24, 25)
+        );
+        assert_eq!((l.time_left, l.time_right), (34, 104));
+        assert_eq!(l.bottom_offset, 24);
+    }
+
+    #[test]
+    fn the_stop_button_grows_with_the_monitor_scale() {
+        let l = pill_layout(2.0);
+        assert_eq!((l.width, l.height), (520, 80));
+        assert_eq!((l.font_px, l.font_small_px), (32, 26));
+        assert_eq!(
+            (
+                l.stop_rect.left,
+                l.stop_rect.top,
+                l.stop_rect.right,
+                l.stop_rect.bottom
+            ),
+            (216, 14, 332, 66)
+        );
+    }
+
+    #[test]
+    fn nothing_overlaps_or_leaves_the_pill_at_any_scale() {
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
+            let l = pill_layout(scale);
+            assert!(l.dot.right <= l.time_left, "scale {scale}");
+            assert!(l.time_right <= l.stop_rect.left, "scale {scale}");
+            assert!(l.stop_rect.right + l.hint_gap < l.width - l.hint_margin);
+            assert!(l.stop_rect.top > 0 && l.stop_rect.bottom < l.height);
+            assert!(l.dot.top >= 0 && l.dot.bottom <= l.height);
+        }
+    }
 }
