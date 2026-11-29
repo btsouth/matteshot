@@ -9,13 +9,12 @@ use image::RgbaImage;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    AlphaBlend, BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
-    CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
-    GetMonitorInfoW, InvalidateRect, RoundRect, SelectObject, SetBkMode, SetStretchBltMode,
-    SetTextColor, StretchDIBits, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-    CLEARTYPE_QUALITY, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_RIGHT,
-    DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, HALFTONE, HDC, HFONT, HMONITOR, MONITORINFO,
-    PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    AlphaBlend, BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetMonitorInfoW,
+    InvalidateRect, RoundRect, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor,
+    StretchDIBits, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HALFTONE, HDC, HFONT,
+    HMONITOR, MONITORINFO, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -34,10 +33,11 @@ use rayon::prelude::*;
 
 use crate::compose::{self, ComposeOpts};
 use crate::config::Config;
+use crate::editing::{make_font, tool_after_pick};
 use crate::output;
 use crate::style::Style;
 
-const ASPECTS: [(&str, Option<f32>); 6] = [
+pub const ASPECTS: [(&str, Option<f32>); 6] = [
     ("Auto", None),
     ("1:1", Some(1.0)),
     ("4:3", Some(4.0 / 3.0)),
@@ -49,6 +49,12 @@ const ASPECTS: [(&str, Option<f32>); 6] = [
 /// Posted by the OCR worker with the recognized word boxes.
 const WM_OCR_READY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 43;
 const WM_UNICHAR_MESSAGE: u32 = 0x0109;
+const WM_MOUSEHWHEEL_MESSAGE: u32 = 0x020E;
+/// MK_CONTROL and MK_SHIFT in a wheel message's key state.
+const MK_CONTROL_FLAG: u32 = 0x0008;
+const MK_SHIFT_FLAG: u32 = 0x0004;
+/// Screen pixels one wheel notch scrolls a zoomed picture.
+const WHEEL_PAN: f32 = 96.0;
 const UNICODE_NOCHAR: usize = 0xFFFF;
 
 /// The single editor window, or 0. One window holds every open capture.
@@ -84,6 +90,7 @@ const TOOLS: [&str; 9] = [
 ];
 const SIZES: [f32; 3] = [0.7, 1.0, 1.4];
 const TEXT_TOOL: usize = 5;
+const BLUR_TOOL: usize = 6;
 const STEP_TOOL: usize = 7;
 const PEN_TOOL: usize = 8;
 /// Crop arms like a tool — it takes over the preview and Esc puts it away —
@@ -285,6 +292,15 @@ impl TextSelect {
     }
 }
 
+/// A pan in progress: where it started and the scroll at that moment.
+#[derive(Clone, Copy)]
+struct PanDrag {
+    start: (i32, i32),
+    scroll: (f32, f32),
+    /// Space and the left button rather than the middle one.
+    left_button: bool,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum SliderDrag {
     Padding,
@@ -351,6 +367,18 @@ struct Document {
     sel: usize,
     pad_factor: f32,
     aspect_idx: usize,
+    /// Whether Copy remembers this tab's matte, padding and aspect for the
+    /// next capture. Off for a file reopened from History: it opens on None
+    /// because it is already framed, and that must not become the default.
+    remember_framing: bool,
+    /// View zoom over the fit-to-pane size: 1 is fit, 2 is twice that.
+    zoom: f32,
+    /// How far the zoomed picture is scrolled, in screen pixels from its
+    /// top-left. Only meaningful on an axis where it overflows the pane.
+    scroll: (f32, f32),
+    /// The working bitmap was grown past the pane's size for a zoom, so it
+    /// may shrink again when the zoom comes back down.
+    source_zoomed: bool,
     /// Per-capture override for the finished image's longest edge.
     output_max_edge: u32,
     // Cached preview composite as BGRA.
@@ -400,63 +428,52 @@ struct Snapshot {
     crop: Option<Crop>,
 }
 
-/// How many edits back you can go. Deep enough that nobody hits the wall in a
-/// real session, shallow enough that the clones stay cheap.
-const HISTORY_LIMIT: usize = 40;
+/// The screenshot editor's undo and redo, over whole-document snapshots.
+type History = crate::editing::History<Snapshot>;
 
-/// Bounded undo stack. Each entry is the annotation state as it was
-/// immediately before one edit, so an edit records its own "before" and undo
-/// is a restore rather than an inverse operation.
-#[derive(Default)]
-struct History {
-    steps: Vec<Snapshot>,
-}
-
-impl History {
-    fn push(
-        &mut self,
-        anns: &[crate::annotate::Annotation],
-        counter_next: u32,
-        crop: Option<Crop>,
-    ) {
-        self.steps.push(Snapshot {
-            anns: anns.to_vec(),
-            counter_next,
-            crop,
-        });
-        if self.steps.len() > HISTORY_LIMIT {
-            self.steps.remove(0);
-        }
-    }
-
-    /// Drop the most recent step without applying it, for an edit that turned
-    /// out not to be one (a stray click that drew nothing).
-    fn discard(&mut self) {
-        self.steps.pop();
-    }
-
-    fn undo(&mut self) -> Option<Snapshot> {
-        self.steps.pop()
-    }
-
-    #[cfg(test)]
-    fn depth(&self) -> usize {
-        self.steps.len()
-    }
+#[derive(Clone, Copy)]
+enum HistoryStep {
+    Undo,
+    Redo,
+    Revert,
 }
 
 impl Document {
     /// Record the current annotations as an undo point. Call before mutating.
     fn push_history(&mut self) {
-        self.history.push(&self.anns, self.counter_next, self.crop);
+        let before = self.snapshot();
+        self.history.push(before);
     }
 
     fn discard_history(&mut self) {
         self.history.discard();
     }
 
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            anns: self.anns.clone(),
+            counter_next: self.counter_next,
+            crop: self.crop,
+        }
+    }
+
     /// Step back one edit. False when there is nothing left to undo.
     fn undo(&mut self) -> bool {
+        self.step_history(HistoryStep::Undo)
+    }
+
+    /// Step forward one undone edit. False when there is nothing to redo.
+    fn redo(&mut self) -> bool {
+        self.step_history(HistoryStep::Redo)
+    }
+
+    /// Put back the state from before the edit in progress, which the
+    /// history then forgets (Esc on a caption being typed).
+    fn revert(&mut self) -> bool {
+        self.step_history(HistoryStep::Revert)
+    }
+
+    fn step_history(&mut self, step: HistoryStep) -> bool {
         // A live drag holds an index into `anns`. Ctrl+Z is not blocked by
         // mouse capture the way the Undo chip is, so swapping the vector out
         // mid-drag would leave the next mouse move editing whichever
@@ -464,7 +481,13 @@ impl Document {
         if self.drawing || self.moving.is_some() {
             return false;
         }
-        let Some(snapshot) = self.history.undo() else {
+        let current = self.snapshot();
+        let snapshot = match step {
+            HistoryStep::Undo => self.history.undo(current),
+            HistoryStep::Redo => self.history.redo(current),
+            HistoryStep::Revert => self.history.revert(),
+        };
+        let Some(snapshot) = snapshot else {
             return false;
         };
         self.anns = snapshot.anns;
@@ -548,8 +571,6 @@ struct State {
     /// Index into `docs` of the tab on screen. Always valid: the window closes
     /// when the last tab does.
     active: usize,
-    /// Supersampling factor from settings; the same for every capture.
-    export_scale: u32,
     controls: Vec<(RECT, Ctl)>,
     tab_strip: RECT,
     preview_box: RECT,
@@ -574,6 +595,10 @@ struct State {
     caption_size: f32,
     caption_style: crate::annotate::TextStyle,
     caption_box_opacity: f32,
+    /// The Blur tool paints an opaque box instead of a mosaic.
+    redact_solid: bool,
+    /// A pan in progress: middle drag, or Space and a left drag.
+    pan_drag: Option<PanDrag>,
     /// Inline numeric editor for a per-capture output width or height.
     custom_size_edit: Option<CustomSizeEdit>,
     /// Transient "copied" confirmation shown in the hint line after Copy.
@@ -666,25 +691,6 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-unsafe fn make_font(height: i32, weight: i32) -> HFONT {
-    CreateFontW(
-        height,
-        0,
-        0,
-        0,
-        weight,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET,
-        windows::Win32::Graphics::Gdi::FONT_OUTPUT_PRECISION(0),
-        windows::Win32::Graphics::Gdi::FONT_CLIP_PRECISION(0),
-        CLEARTYPE_QUALITY,
-        FF_DONTCARE.0 as u32,
-        w!("Segoe UI"),
-    )
-}
-
 unsafe fn state_of(hwnd: HWND) -> Option<&'static mut State> {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
     ptr.as_mut()
@@ -706,13 +712,6 @@ fn annotation_tool_index(shape: &crate::annotate::Shape) -> usize {
         crate::annotate::Shape::Counter { .. } => 7,
         crate::annotate::Shape::Freehand { .. } => PEN_TOOL,
     }
-}
-
-/// Picking a tool arms it until it is put away: picking the armed one again
-/// disarms, picking another switches. Nothing else clears it except Esc, so a
-/// run of boxes or arrows takes one trip to the palette.
-fn tool_after_pick(current: Option<usize>, picked: usize) -> Option<usize> {
-    (current != Some(picked)).then_some(picked)
 }
 
 /// Arm the crop tool: the whole capture comes back on screen with the current
@@ -813,6 +812,34 @@ fn text_context(state: &State) -> bool {
             .is_some_and(|ann| matches!(ann.shape, crate::annotate::Shape::Text { .. }))
 }
 
+/// Whether the side panel is showing the redaction style: the Blur tool is
+/// armed or a redaction is selected, and no caption is being worked on.
+fn redact_context(state: &State) -> bool {
+    !text_context(state)
+        && (state.tool == Some(BLUR_TOOL)
+            || state
+                .doc()
+                .selected
+                .and_then(|index| state.doc().anns.get(index))
+                .is_some_and(|ann| matches!(ann.shape, crate::annotate::Shape::Blur { .. })))
+}
+
+/// Whether the panel's lower block holds tool properties (caption or
+/// redaction) instead of the output size.
+fn properties_context(state: &State) -> bool {
+    text_context(state) || redact_context(state)
+}
+
+/// Label for one of the two redaction style chips, which reuse the caption
+/// style rects: the first is the mosaic, the second the solid fill.
+fn redact_style_label(index: usize) -> &'static str {
+    if index == 0 {
+        "Mosaic"
+    } else {
+        "Solid"
+    }
+}
+
 fn control_visible(state: &State, control: Ctl) -> bool {
     if matches!(control, Ctl::Share) {
         return state.can_share;
@@ -822,12 +849,12 @@ fn control_visible(state: &State, control: Ctl) -> bool {
         control,
         Ctl::CustomSizeField | Ctl::CustomSizeDone | Ctl::CustomSizeCancel
     ) {
-        return custom_size && !text_context(state);
+        return custom_size && !properties_context(state);
     }
     if custom_size && matches!(control, Ctl::OutputSize(_) | Ctl::CustomSize) {
         return false;
     }
-    !text_context(state)
+    !properties_context(state)
         || !matches!(
             control,
             Ctl::OutputSize(_)
@@ -896,6 +923,10 @@ fn sync_annotation_controls(state: &mut State, index: usize) {
     state.caption_size = ann.size;
     state.caption_style = ann.text_style;
     state.caption_box_opacity = ann.text_box_opacity;
+    // The redaction chips speak for the selected box.
+    if let crate::annotate::Shape::Blur { solid, .. } = ann.shape {
+        state.redact_solid = solid;
+    }
 }
 
 /// Longest edge the preview working bitmap should have for this viewport.
@@ -965,16 +996,21 @@ fn preview_sources(raw: &RgbaImage, target_edge: u32) -> (RgbaImage, f32, RgbaIm
 /// when nothing is needed.
 fn ensure_preview_source(state: &mut State) -> bool {
     let (content_w, content_h) = state.doc().content().dimensions();
-    let target = preview_target_edge(state.preview_box, content_w, content_h);
+    let base = preview_target_edge(state.preview_box, content_w, content_h);
+    let target = zoomed_target_edge(base, state.doc().zoom, content_w, content_h);
     let current = state.doc().small.width().max(state.doc().small.height());
     // A few pixels either way is not worth a full resize of the capture. A
     // changed crop is not optional though: the working bitmaps come from the
     // wrong pixels until they are rebuilt, however big they happen to be.
-    if !state.doc().content_dirty && target <= (current as f32 * 1.05) as u32 {
+    // A bitmap grown for a zoom gives the memory back once the zoom drops.
+    let grow = target > (current as f32 * 1.05) as u32;
+    let shrink = state.doc().source_zoomed && current as f32 > target as f32 * 1.5;
+    if !state.doc().content_dirty && !grow && !shrink {
         return false;
     }
     let (small, metric, small_fast, metric_fast) = preview_sources(state.doc().content(), target);
     let doc = state.doc_mut();
+    doc.source_zoomed = target > base;
     doc.content_dirty = false;
     doc.small = small;
     doc.preview_metric = metric;
@@ -985,6 +1021,80 @@ fn ensure_preview_source(state: &mut State) -> bool {
     // size.
     doc.base_cache = None;
     true
+}
+
+/// Zoom the view to `zoom` around the window point `anchor`, and schedule
+/// the sharper working bitmap for when the gesture settles. Until then the
+/// current one is stretched, so a run of wheel notches stays smooth.
+unsafe fn set_zoom(hwnd: HWND, state: &mut State, zoom: f32, anchor: (i32, i32)) {
+    let fit = fit_geometry(state);
+    let to = if zoom <= 1.0 { 1.0 } else { zoom };
+    let pane = state.preview_box;
+    let from = (state.doc().zoom, state.doc().scroll);
+    let scroll = (
+        zoom_scroll(
+            pane.left,
+            pane.right - pane.left,
+            fit.3 as f32,
+            (from.0, from.1 .0),
+            to,
+            anchor.0,
+        ),
+        zoom_scroll(
+            pane.top,
+            pane.bottom - pane.top,
+            fit.4 as f32,
+            (from.0, from.1 .1),
+            to,
+            anchor.1,
+        ),
+    );
+    if to == from.0 {
+        return;
+    }
+    let doc = state.doc_mut();
+    doc.zoom = to;
+    doc.scroll = if to == 1.0 { (0.0, 0.0) } else { scroll };
+    let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
+        Some(hwnd),
+        ZOOM_SETTLE_TIMER,
+        ZOOM_SETTLE_MS,
+        None,
+    );
+    let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
+/// Zoom by wheel notches or key presses, limited to eight screen pixels per
+/// capture pixel.
+unsafe fn step_zoom(hwnd: HWND, state: &mut State, steps: f32, anchor: (i32, i32)) {
+    let fit = fit_geometry(state);
+    let limit = zoom_limit(fit.2, preview_source(state).1);
+    let next = stepped_zoom(state.doc().zoom, steps, limit);
+    set_zoom(hwnd, state, next, anchor);
+}
+
+/// Scroll a zoomed view by screen pixels.
+unsafe fn pan_by(hwnd: HWND, state: &mut State, dx: f32, dy: f32) {
+    if state.doc().zoom <= 1.0 {
+        return;
+    }
+    let (_, _, _, dw, dh) = draw_geometry(state);
+    let pane = state.preview_box;
+    let (sx, sy) = state.doc().scroll;
+    let scroll = (
+        clamp_scroll(pane.right - pane.left, dw as f32, sx + dx),
+        clamp_scroll(pane.bottom - pane.top, dh as f32, sy + dy),
+    );
+    if scroll != state.doc().scroll {
+        state.doc_mut().scroll = scroll;
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// The centre of the pane, for zooming from the keyboard.
+fn pane_centre(state: &State) -> (i32, i32) {
+    let pane = state.preview_box;
+    ((pane.left + pane.right) / 2, (pane.top + pane.bottom) / 2)
 }
 
 /// Preview source for the current interaction: reduced while a geometry drag
@@ -1008,7 +1118,7 @@ fn opts_of(state: &State, metric: f32) -> ComposeOpts {
 
 /// Zoom a preview bitmap to fill its viewport. Draft previews contain fewer
 /// pixels, but `quality_scale` expands them back to their full-preview logical
-/// size so changing render quality never changes the geometry on screen. The
+/// size so a draft never changes the geometry on screen. The
 /// editor may upscale this working bitmap: exported pixels are unaffected, and
 /// readable editing is more useful than leaving large monitors half empty.
 fn preview_draw_geometry(
@@ -1036,6 +1146,101 @@ fn preview_draw_geometry(
     (dx, dy, source_scale, dw, dh)
 }
 
+/// The most a zoom may enlarge the fit-to-pane view.
+const ZOOM_MAX: f32 = 64.0;
+/// How far one wheel notch or Ctrl+Plus zooms.
+const ZOOM_STEP: f32 = 1.25;
+/// Pixels the working bitmap may hold while zoomed in. Every annotation
+/// edit recomposes it, so this is what bounds how slow an edit can get.
+const ZOOM_PIXEL_BUDGET: f64 = 16_000_000.0;
+/// Timer that rebuilds the working bitmap once a zoom gesture settles.
+const ZOOM_SETTLE_TIMER: usize = 2;
+const ZOOM_SETTLE_MS: u32 = 160;
+
+/// Scroll clamped so the picture never leaves a gap at either end.
+fn clamp_scroll(view: i32, drawn: f32, scroll: f32) -> f32 {
+    scroll.clamp(0.0, (drawn - view as f32).max(0.0))
+}
+
+/// Where a picture `drawn` pixels long starts on one axis of the pane: centred
+/// when it fits, scrolled when it does not.
+fn axis_origin(start: i32, view: i32, drawn: f32, scroll: f32) -> i32 {
+    if drawn <= view as f32 {
+        start + ((view as f32 - drawn) / 2.0).round() as i32
+    } else {
+        start - clamp_scroll(view, drawn, scroll).round() as i32
+    }
+}
+
+/// Fit-to-pane geometry, enlarged by `zoom` and scrolled. At 1 it is the fit.
+fn zoomed_geometry(
+    fit: (i32, i32, f32, i32, i32),
+    pane: RECT,
+    zoom: f32,
+    scroll: (f32, f32),
+) -> (i32, i32, f32, i32, i32) {
+    if zoom <= 1.0 {
+        return fit;
+    }
+    let (_, _, scale, dw, dh) = fit;
+    let (w, h) = (dw as f32 * zoom, dh as f32 * zoom);
+    let x = axis_origin(pane.left, pane.right - pane.left, w, scroll.0);
+    let y = axis_origin(pane.top, pane.bottom - pane.top, h, scroll.1);
+    (x, y, scale * zoom, w.round() as i32, h.round() as i32)
+}
+
+/// The scroll on one axis that keeps the point under `anchor` still while
+/// the zoom goes from `from` to `to`. `fit_drawn` is the fitted length.
+fn zoom_scroll(
+    start: i32,
+    view: i32,
+    fit_drawn: f32,
+    from: (f32, f32),
+    to: f32,
+    anchor: i32,
+) -> f32 {
+    let (from_zoom, from_scroll) = from;
+    let drawn_from = (fit_drawn * from_zoom.max(1.0)).max(1.0);
+    let origin = axis_origin(start, view, drawn_from, from_scroll) as f32;
+    let along = ((anchor as f32 - origin) / drawn_from).clamp(0.0, 1.0);
+    let drawn_to = fit_drawn * to.max(1.0);
+    clamp_scroll(
+        view,
+        drawn_to,
+        start as f32 - (anchor as f32 - along * drawn_to),
+    )
+}
+
+/// The working bitmap's long edge for a zoom: the pane's target scaled up,
+/// within a pixel budget and never past the capture itself.
+fn zoomed_target_edge(base: u32, zoom: f32, raw_w: u32, raw_h: u32) -> u32 {
+    if zoom <= 1.0 {
+        return base;
+    }
+    let long = raw_w.max(raw_h).max(1) as f64;
+    let short = raw_w.min(raw_h).max(1) as f64;
+    let budget_edge = (ZOOM_PIXEL_BUDGET * long / short).sqrt();
+    let want = base as f64 * zoom as f64;
+    want.min(budget_edge).max(base as f64).min(long).round() as u32
+}
+
+/// The largest useful zoom: one capture pixel eight screen pixels wide.
+fn zoom_limit(fit_scale: f32, metric: f32) -> f32 {
+    let screen_per_raw = (fit_scale * metric).max(1e-6);
+    (8.0 / screen_per_raw).clamp(1.0, ZOOM_MAX)
+}
+
+/// The next zoom after `steps` notches (negative zooms out), snapped back to
+/// the fit when it comes within a few percent of it.
+fn stepped_zoom(zoom: f32, steps: f32, limit: f32) -> f32 {
+    let next = (zoom * ZOOM_STEP.powf(steps)).clamp(1.0, limit.max(1.0));
+    if next < 1.04 {
+        1.0
+    } else {
+        next
+    }
+}
+
 fn preview_quality_scale(state: &State) -> f32 {
     let active_metric = preview_source(state).1;
     if active_metric > 0.0 {
@@ -1045,14 +1250,29 @@ fn preview_quality_scale(state: &State) -> f32 {
     }
 }
 
-/// Shared view transform: preview blit offset/scale and content padding.
-fn view_params(state: &State) -> (i32, i32, f32, f32, f32) {
-    let (dx, dy, draw_scale, _, _) = preview_draw_geometry(
+/// The preview's fit-to-pane geometry, before any zoom.
+fn fit_geometry(state: &State) -> (i32, i32, f32, i32, i32) {
+    preview_draw_geometry(
         state.preview_box,
         state.doc().preview_w,
         state.doc().preview_h,
         preview_quality_scale(state),
-    );
+    )
+}
+
+/// Where the preview is drawn now: fitted, then zoomed and scrolled.
+fn draw_geometry(state: &State) -> (i32, i32, f32, i32, i32) {
+    zoomed_geometry(
+        fit_geometry(state),
+        state.preview_box,
+        state.doc().zoom,
+        state.doc().scroll,
+    )
+}
+
+/// Shared view transform: preview blit offset/scale and content padding.
+fn view_params(state: &State) -> (i32, i32, f32, f32, f32) {
+    let (dx, dy, draw_scale, _, _) = draw_geometry(state);
     if compose::is_plain(&state.doc().styles[state.doc().sel]) {
         return (dx, dy, draw_scale, 0.0, 0.0);
     }
@@ -1069,6 +1289,11 @@ fn view_params(state: &State) -> (i32, i32, f32, f32, f32) {
 /// capture so that changing the crop moves the picture under them instead of
 /// invalidating them. The crop origin is what converts between the two.
 fn to_raw(state: &State, x: i32, y: i32) -> Option<(f32, f32)> {
+    // Zoomed in, the picture runs on under the side panel and the tabs.
+    // Those are controls, not canvas.
+    if state.doc().zoom > 1.0 && !in_rect(&state.preview_box, x, y) {
+        return None;
+    }
     let (rx, ry) = to_raw_unbounded(state, x, y);
     let (x0, y0, x1, y1) = content_bounds(state);
     if rx < x0 - 40.0 || ry < y0 - 40.0 || rx > x1 + 40.0 || ry > y1 + 40.0 {
@@ -1160,7 +1385,7 @@ fn ann_bounds(ann: &crate::annotate::Annotation) -> (f32, f32, f32, f32) {
         crate::annotate::Shape::Rect { a, b }
         | crate::annotate::Shape::Ellipse { a, b }
         | crate::annotate::Shape::Highlight { a, b }
-        | crate::annotate::Shape::Blur { a, b } => {
+        | crate::annotate::Shape::Blur { a, b, .. } => {
             (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1))
         }
         crate::annotate::Shape::Text { pos, text } => {
@@ -1230,7 +1455,7 @@ fn nearest_word(words: &[crate::ocr::Word], p: (f32, f32)) -> Option<usize> {
 fn redacted(anns: &[crate::annotate::Annotation], word: &crate::ocr::Word) -> bool {
     let (wx0, wy0, wx1, wy1) = word.rect;
     anns.iter().any(|ann| {
-        let crate::annotate::Shape::Blur { a, b } = &ann.shape else {
+        let crate::annotate::Shape::Blur { a, b, .. } = &ann.shape else {
             return false;
         };
         let overlap_x = wx1.min(a.0.max(b.0)) - wx0.max(a.0.min(b.0));
@@ -1513,18 +1738,17 @@ fn preview_composite(
 
 /// Full-quality result with the current tweaks and annotations applied.
 fn final_image(state: &State) -> RgbaImage {
-    final_image_of(state.doc(), state.export_scale)
+    final_image_of(state.doc())
 }
 
 /// The same for any open capture, not only the tab on screen.
-fn final_image_of(doc: &Document, export_scale: u32) -> RgbaImage {
+fn final_image_of(doc: &Document) -> RgbaImage {
     render_final(
         doc.content(),
         &doc.anns,
         doc.content_origin(),
         &doc.styles[doc.sel],
         (doc.pad_factor, ASPECTS[doc.aspect_idx].1),
-        export_scale,
         doc.output_max_edge,
     )
 }
@@ -1542,25 +1766,17 @@ fn render_final(
     origin: (f32, f32),
     style: &Style,
     matte: (f32, Option<f32>),
-    export_scale: u32,
     output_max_edge: u32,
 ) -> RgbaImage {
     let plain = compose::is_plain(style);
     let (pad_factor, aspect) = matte;
     let (ox, oy) = origin;
     if plain {
-        // None: no matte, so no aspect-padded canvas. Same supersample
-        // compose::export uses, then the output-size cap.
-        let scale = compose::export_super_scale(content.width(), content.height(), export_scale);
-        let mut scaled = compose::scale_plain(content, export_scale);
-        crate::annotate::render(
-            &mut scaled,
-            anns,
-            scale as f32,
-            (-ox * scale as f32, -oy * scale as f32),
-            None,
-        );
-        return output::resize_to_max_edge(&scaled, output_max_edge);
+        // None: no matte, so no aspect-padded canvas. The raw content with
+        // its annotations, then the output-size cap.
+        let mut plain = content.clone();
+        crate::annotate::render(&mut plain, anns, 1.0, (-ox, -oy), None);
+        return output::resize_to_max_edge(&plain, output_max_edge);
     }
     // SBS-1020: size the framed canvas *before* compose_base. Cap-then-compose
     // (or the 9.4 MP Original+aspect budget) so a 19k-px scroll + 16:9 cannot
@@ -1571,7 +1787,6 @@ fn render_final(
         pad_factor,
         aspect,
         true,
-        export_scale,
         output_max_edge,
     );
     let mut scaled = if (plan.content_w, plan.content_h) == content.dimensions() {
@@ -1602,16 +1817,12 @@ fn render_final(
 }
 
 /// Exact matte dimensions before the optional output-size cap, without
-/// rendering the full-size image. Includes the small-capture supersample so
-/// custom-size bounds match Copy/Save.
+/// rendering the full-size image, so custom-size bounds match Copy/Save.
 fn composed_dimensions(state: &State) -> (u32, u32) {
     let (mut width, mut height) = state.doc().content_dimensions();
-    let scale = compose::export_super_scale(width, height, state.export_scale);
-    width *= scale;
-    height *= scale;
     if !compose::is_plain(&state.doc().styles[state.doc().sel]) {
         let opts = ComposeOpts {
-            metric_scale: scale as f32,
+            metric_scale: 1.0,
             pad_factor: state.doc().pad_factor,
             aspect: ASPECTS[state.doc().aspect_idx].1,
         };
@@ -1631,7 +1842,6 @@ fn final_dimensions(state: &State) -> (u32, u32) {
         compose::is_plain(&state.doc().styles[state.doc().sel]),
         state.doc().pad_factor,
         ASPECTS[state.doc().aspect_idx].1,
-        state.export_scale,
         state.doc().output_max_edge,
     )
 }
@@ -1642,24 +1852,15 @@ fn final_size(
     plain: bool,
     pad_factor: f32,
     aspect: Option<f32>,
-    export_scale: u32,
     max_edge: u32,
 ) -> (u32, u32) {
     if plain {
-        let scale = compose::export_super_scale(content_w, content_h, export_scale);
-        return output::resized_dimensions(content_w * scale, content_h * scale, max_edge);
+        return output::resized_dimensions(content_w, content_h, max_edge);
     }
     // Same plan Copy/Save uses, so Original + a forced aspect reports the
     // 9.4 MP canvas rather than the native padded size we will not allocate.
-    let plan = compose::plan_framed_export(
-        content_w,
-        content_h,
-        pad_factor,
-        aspect,
-        true,
-        export_scale,
-        max_edge,
-    );
+    let plan =
+        compose::plan_framed_export(content_w, content_h, pad_factor, aspect, true, max_edge);
     output::resized_dimensions(plan.canvas_w, plan.canvas_h, max_edge)
 }
 
@@ -1699,7 +1900,7 @@ fn custom_size_value(input: &str, dimensions: (u32, u32)) -> Option<u32> {
 /// Prefill for the custom-size field. Original (`0`) is out of the typeable
 /// range; use the long edge Copy/Save actually writes, not the native canvas
 /// the 9.4 MP plan refused to allocate. Bounds follow `composed_dimensions`
-/// (supersampled plain, native padded framed) up to `OUTPUT_CUSTOM_MAX`.
+/// (native plain, native padded framed) up to `OUTPUT_CUSTOM_MAX`.
 fn custom_size_initial(current: u32, native: (u32, u32), shown: (u32, u32)) -> u32 {
     let (minimum, maximum) = custom_size_bounds(native);
     if (minimum..=maximum).contains(&current) {
@@ -1947,6 +2148,138 @@ unsafe fn paint_tabs(hdc: HDC, state: &State) {
     }
 }
 
+/// The visible part of the preview bitmap, so a zoomed-in picture costs a
+/// pane's worth of blitting instead of the whole stretched image.
+///
+/// `drawn` is the bitmap's on-screen rect as `(x, y, w, h)`. Returns the
+/// source rect `(x0, y0, x1, y1)` in bitmap pixels, rounded outward, and the
+/// screen rect it lands on, or `None` when nothing of it is in the pane.
+fn visible_source(
+    drawn: (i32, i32, i32, i32),
+    bitmap: (i32, i32),
+    pane: RECT,
+) -> Option<((i32, i32, i32, i32), RECT)> {
+    let (dx, dy, dw, dh) = drawn;
+    let (pw, ph) = bitmap;
+    if dw <= 0 || dh <= 0 || pw <= 0 || ph <= 0 {
+        return None;
+    }
+    let left = dx.max(pane.left);
+    let top = dy.max(pane.top);
+    let right = (dx + dw).min(pane.right);
+    let bottom = (dy + dh).min(pane.bottom);
+    if right <= left || bottom <= top {
+        return None;
+    }
+    // Screen pixels per bitmap pixel on each axis.
+    let (kx, ky) = (dw as f64 / pw as f64, dh as f64 / ph as f64);
+    let x0 = (((left - dx) as f64 / kx).floor() as i32).clamp(0, pw);
+    let y0 = (((top - dy) as f64 / ky).floor() as i32).clamp(0, ph);
+    let x1 = (((right - dx) as f64 / kx).ceil() as i32).clamp(x0 + 1, pw);
+    let y1 = (((bottom - dy) as f64 / ky).ceil() as i32).clamp(y0 + 1, ph);
+    let screen = RECT {
+        left: dx + (x0 as f64 * kx).round() as i32,
+        top: dy + (y0 as f64 * ky).round() as i32,
+        right: dx + (x1 as f64 * kx).round() as i32,
+        bottom: dy + (y1 as f64 * ky).round() as i32,
+    };
+    Some(((x0, y0, x1, y1), screen))
+}
+
+/// Blit the preview bitmap at `drawn`. When only part of it is on screen
+/// that part is copied out first, which keeps the source origin at 0,0 and
+/// the cost bounded by the pane.
+unsafe fn paint_preview_bitmap(hdc: HDC, state: &State, drawn: (i32, i32, i32, i32)) {
+    let doc = state.doc();
+    let (pw, ph) = (doc.preview_w, doc.preview_h);
+    let Some(((x0, y0, x1, y1), screen)) = visible_source(drawn, (pw, ph), state.preview_box)
+    else {
+        return;
+    };
+    let whole = (x0, y0, x1, y1) == (0, 0, pw, ph);
+    let (sw, sh) = (x1 - x0, y1 - y0);
+    let part;
+    let pixels: &[u8] = if whole {
+        &doc.preview
+    } else {
+        let row = pw as usize * 4;
+        let mut copy = Vec::with_capacity(sw as usize * sh as usize * 4);
+        for y in y0..y1 {
+            let start = y as usize * row + x0 as usize * 4;
+            copy.extend_from_slice(&doc.preview[start..start + sw as usize * 4]);
+        }
+        part = copy;
+        &part
+    };
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: sw,
+            biHeight: -sh,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // Past 1:1 the pixels are what is being looked at, so they stay crisp
+    // rather than being smoothed into each other.
+    let enlarged = (screen.right - screen.left) > sw * 2;
+    SetStretchBltMode(
+        hdc,
+        if enlarged {
+            windows::Win32::Graphics::Gdi::COLORONCOLOR
+        } else {
+            HALFTONE
+        },
+    );
+    StretchDIBits(
+        hdc,
+        screen.left,
+        screen.top,
+        screen.right - screen.left,
+        screen.bottom - screen.top,
+        0,
+        0,
+        sw,
+        sh,
+        Some(pixels.as_ptr() as *const _),
+        &info,
+        DIB_RGB_COLORS,
+        SRCCOPY,
+    );
+}
+
+/// The zoom readout in the pane's top-right corner, as the size of a capture
+/// pixel on screen: 100% is one to one.
+unsafe fn paint_zoom_badge(hdc: HDC, state: &State) {
+    let (_, _, draw_scale, _, _) = draw_geometry(state);
+    let percent = (draw_scale * preview_source(state).1 * 100.0).round() as i32;
+    let text = format!("{percent}%   Ctrl+0 fit");
+    let sc = |v: i32| (v as f32 * state.scale) as i32;
+    let pane = state.preview_box;
+    let badge = RECT {
+        left: pane.right - sc(150),
+        top: pane.top + sc(8),
+        right: pane.right - sc(8),
+        bottom: pane.top + sc(32),
+    };
+    let fill = CreateSolidBrush(state.theme.panel);
+    FillRect(hdc, &badge, fill);
+    let _ = DeleteObject(fill.into());
+    SelectObject(hdc, state.font_small.into());
+    SetTextColor(hdc, state.theme.text);
+    let mut wide_text = wide(&text);
+    let mut rc = badge;
+    DrawTextW(
+        hdc,
+        &mut wide_text,
+        &mut rc,
+        windows::Win32::Graphics::Gdi::DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+    );
+}
+
 unsafe fn paint(hdc: HDC, state: &State) {
     let bg = CreateSolidBrush(state.theme.bg);
     FillRect(
@@ -1963,41 +2296,20 @@ unsafe fn paint(hdc: HDC, state: &State) {
     SetBkMode(hdc, TRANSPARENT);
     paint_tabs(hdc, state);
 
-    // Preview, letterboxed into its box.
-    let (dx, dy, _, dw, dh) = preview_draw_geometry(
-        state.preview_box,
-        state.doc().preview_w,
-        state.doc().preview_h,
-        preview_quality_scale(state),
-    );
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: state.doc().preview_w,
-            biHeight: -state.doc().preview_h,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    SetStretchBltMode(hdc, HALFTONE);
-    StretchDIBits(
+    // Preview, letterboxed into its box. Everything drawn over it until the
+    // hint line is clipped to the pane, since a zoomed picture and its
+    // handles would otherwise run out over the controls.
+    let clip = windows::Win32::Graphics::Gdi::SaveDC(hdc);
+    let pane = state.preview_box;
+    windows::Win32::Graphics::Gdi::IntersectClipRect(
         hdc,
-        dx,
-        dy,
-        dw,
-        dh,
-        0,
-        0,
-        state.doc().preview_w,
-        state.doc().preview_h,
-        Some(state.doc().preview.as_ptr() as *const _),
-        &info,
-        DIB_RGB_COLORS,
-        SRCCOPY,
+        pane.left,
+        pane.top,
+        pane.right,
+        pane.bottom,
     );
+    let (dx, dy, _, dw, dh) = draw_geometry(state);
+    paint_preview_bitmap(hdc, state, (dx, dy, dw, dh));
 
     // Crop overlay: everything the crop would discard is washed out, and the
     // kept rectangle carries the frame, corner handles and a size readout.
@@ -2209,6 +2521,11 @@ unsafe fn paint(hdc: HDC, state: &State) {
         wash_all(hdc, state.theme.accent, &boxes);
     }
 
+    if state.doc().zoom > 1.0 {
+        paint_zoom_badge(hdc, state);
+    }
+    let _ = windows::Win32::Graphics::Gdi::RestoreDC(hdc, clip);
+
     // Contextual hint line under the preview.
     let select_hint = state.doc().text_select.as_ref().map(|select| {
         if let Some(message) = &select.message {
@@ -2304,14 +2621,16 @@ unsafe fn paint(hdc: HDC, state: &State) {
             state.caption_size_slider.top - lh,
             "TEXT PROPERTIES",
         );
-    } else if state.custom_size_edit.is_some() {
+    } else if redact_context(state) {
+        let (rect, _) = state.caption_style_controls[0];
+        label(hdc, state, rect.left, rect.top - lh, "REDACTION");
+    } else if let Some(edit) = state.custom_size_edit.as_ref() {
         let (r, _) = state
             .controls
             .iter()
             .find(|(_, control)| matches!(control, Ctl::CustomSizeField))
             .unwrap();
         let current = composed_dimensions(state);
-        let edit = state.custom_size_edit.as_ref().unwrap();
         let input = &edit.input;
         let result = custom_size_result(input, current);
         let detail = if edit.invalid {
@@ -2572,6 +2891,18 @@ unsafe fn paint(hdc: HDC, state: &State) {
             opacity_active,
         );
     }
+    if redact_context(state) {
+        for (index, (rect, _)) in state.caption_style_controls.iter().enumerate() {
+            chip(
+                hdc,
+                *rect,
+                redact_style_label(index),
+                state,
+                state.redact_solid == (index == 1),
+                false,
+            );
+        }
+    }
 
     // Slider.
     let sr = state.slider_rect;
@@ -2674,7 +3005,17 @@ unsafe fn copy_image(hwnd: HWND, state: &mut State) {
     ) {
         Ok(_) => {
             state.doc_mut().mark_saved();
-            let _ = Config::update(|cfg| cfg.last_style = state.doc_mut().sel);
+            if state.doc().remember_framing {
+                let (sel, pad, aspect) = {
+                    let doc = state.doc();
+                    (doc.sel, doc.pad_factor, doc.aspect_idx)
+                };
+                let _ = Config::update(|cfg| {
+                    cfg.last_style = sel;
+                    cfg.last_pad_factor = pad;
+                    cfg.last_aspect = aspect;
+                });
+            }
             if cfg.keep_editor_open {
                 state.copy_hint = Some(("copied".into(), std::time::Instant::now()));
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -2946,7 +3287,7 @@ fn hit_ann(state: &State, p: (f32, f32)) -> Option<usize> {
                     || dist_seg(p, (x1, y1), (x0, y1)) <= tol
                     || dist_seg(p, (x0, y1), (x0, y0)) <= tol
             }
-            crate::annotate::Shape::Blur { a, b } => {
+            crate::annotate::Shape::Blur { a, b, .. } => {
                 p.0 >= a.0.min(b.0) - tol
                     && p.0 <= a.0.max(b.0) + tol
                     && p.1 >= a.1.min(b.1) - tol
@@ -2982,7 +3323,7 @@ fn grab_probe(ann: &crate::annotate::Annotation, p: (f32, f32), tol: f32) -> Gra
         crate::annotate::Shape::Rect { a, b }
         | crate::annotate::Shape::Ellipse { a, b }
         | crate::annotate::Shape::Highlight { a, b }
-        | crate::annotate::Shape::Blur { a, b } => {
+        | crate::annotate::Shape::Blur { a, b, .. } => {
             let (x0, y0) = (a.0.min(b.0), a.1.min(b.1));
             let (x1, y1) = (a.0.max(b.0), a.1.max(b.1));
             let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
@@ -3004,7 +3345,7 @@ fn normalize_rect(ann: &mut crate::annotate::Annotation) {
     if let crate::annotate::Shape::Rect { a, b }
     | crate::annotate::Shape::Ellipse { a, b }
     | crate::annotate::Shape::Highlight { a, b }
-    | crate::annotate::Shape::Blur { a, b } = &mut ann.shape
+    | crate::annotate::Shape::Blur { a, b, .. } = &mut ann.shape
     {
         let (x0, y0) = (a.0.min(b.0), a.1.min(b.1));
         let (x1, y1) = (a.0.max(b.0), a.1.max(b.1));
@@ -3049,7 +3390,7 @@ fn apply_grab(ann: &mut crate::annotate::Annotation, grab: Grab, p: (f32, f32), 
             if let crate::annotate::Shape::Rect { a, b }
             | crate::annotate::Shape::Ellipse { a, b }
             | crate::annotate::Shape::Highlight { a, b }
-            | crate::annotate::Shape::Blur { a, b } = &mut ann.shape
+            | crate::annotate::Shape::Blur { a, b, .. } = &mut ann.shape
             {
                 match k {
                     0 => *a = p,
@@ -3081,7 +3422,7 @@ fn translate_ann(ann: &mut crate::annotate::Annotation, d: (f32, f32)) {
         crate::annotate::Shape::Rect { a, b }
         | crate::annotate::Shape::Ellipse { a, b }
         | crate::annotate::Shape::Highlight { a, b }
-        | crate::annotate::Shape::Blur { a, b } => {
+        | crate::annotate::Shape::Blur { a, b, .. } => {
             shift(a);
             shift(b);
         }
@@ -3402,6 +3743,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     (lparam.0 & 0xFFFF) as i16 as i32,
                     ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
                 );
+                if let Some(pan) = state.pan_drag {
+                    // MK_LBUTTON or MK_MBUTTON. Capture lost mid-drag (Alt+Tab)
+                    // never sends the button-up, so a move without the button
+                    // ends the pan instead of dragging the picture around.
+                    let held = if pan.left_button { 0x0001 } else { 0x0010 };
+                    if wparam.0 & held == 0 {
+                        state.pan_drag = None;
+                        let _ = ReleaseCapture();
+                        return LRESULT(0);
+                    }
+                    let (_, _, _, dw, dh) = draw_geometry(state);
+                    let pane = state.preview_box;
+                    state.doc_mut().scroll = (
+                        clamp_scroll(
+                            pane.right - pane.left,
+                            dw as f32,
+                            pan.scroll.0 - (x - pan.start.0) as f32,
+                        ),
+                        clamp_scroll(
+                            pane.bottom - pane.top,
+                            dh as f32,
+                            pan.scroll.1 - (y - pan.start.1) as f32,
+                        ),
+                    );
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return LRESULT(0);
+                }
                 if state
                     .doc_mut()
                     .text_select
@@ -3598,6 +3966,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                     return LRESULT(0);
                 }
+                // Space and a drag pans a zoomed picture, as in most image
+                // editors. Not while a caption is taking the keystrokes.
+                if state.doc().zoom > 1.0
+                    && state.doc().editing.is_none()
+                    && in_rect(&state.preview_box, x, y)
+                    && windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
+                        windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE.0 as i32,
+                    ) < 0
+                {
+                    state.pan_drag = Some(PanDrag {
+                        start: (x, y),
+                        scroll: state.doc().scroll,
+                        left_button: true,
+                    });
+                    SetCapture(hwnd);
+                    return LRESULT(0);
+                }
                 if state.custom_size_edit.is_some() {
                     let inside_inline_editor = state.controls.iter().any(|(rect, control)| {
                         matches!(
@@ -3675,6 +4060,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         return LRESULT(0);
                     }
                 }
+                if redact_context(state) {
+                    if let Some(index) = state
+                        .caption_style_controls
+                        .iter()
+                        .position(|(rect, _)| in_rect(rect, x, y))
+                    {
+                        let solid = index == 1;
+                        state.redact_solid = solid;
+                        // A selected redaction switches style too, undoably.
+                        if let Some(selected) = state.doc().selected {
+                            let changes_style = state.doc().anns.get(selected).is_some_and(|ann| {
+                                matches!(ann.shape, crate::annotate::Shape::Blur { solid: cur, .. } if cur != solid)
+                            });
+                            if changes_style {
+                                state.doc_mut().push_history();
+                                if let Some(crate::annotate::Shape::Blur { solid: style, .. }) =
+                                    state.doc_mut().anns.get_mut(selected).map(|a| &mut a.shape)
+                                {
+                                    *style = solid;
+                                }
+                            }
+                        }
+                        rebuild_preview(state);
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        return LRESULT(0);
+                    }
+                }
                 // Clicking away accepts the caption and returns to Select.
                 // Enter remains optional, matching the video editor.
                 if state.doc_mut().editing.is_some() {
@@ -3721,6 +4133,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let caption_size = state.caption_size;
                     let caption_style = state.caption_style;
                     let caption_color = state.text_color_idx;
+                    let redact_solid = state.redact_solid;
                     use crate::annotate::Shape;
                     let drag_shape = match tool {
                         0 => Some(Shape::Arrow { from: p, to: p }),
@@ -3728,7 +4141,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         2 => Some(Shape::Rect { a: p, b: p }),
                         3 => Some(Shape::Ellipse { a: p, b: p }),
                         4 => Some(Shape::Highlight { a: p, b: p }),
-                        6 => Some(Shape::Blur { a: p, b: p }),
+                        6 => Some(Shape::Blur {
+                            a: p,
+                            b: p,
+                            solid: redact_solid,
+                        }),
                         PEN_TOOL => Some(Shape::Freehand { points: vec![p] }),
                         _ => None,
                     };
@@ -3813,6 +4230,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_LBUTTONUP => {
             if let Some(state) = state_of(hwnd) {
+                if state.pan_drag.is_some_and(|pan| pan.left_button) {
+                    state.pan_drag = None;
+                    let _ = ReleaseCapture();
+                    return LRESULT(0);
+                }
                 if state
                     .doc_mut()
                     .text_select
@@ -3859,7 +4281,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         Some(crate::annotate::Shape::Rect { a, b })
                         | Some(crate::annotate::Shape::Ellipse { a, b })
                         | Some(crate::annotate::Shape::Highlight { a, b })
-                        | Some(crate::annotate::Shape::Blur { a, b }) => {
+                        | Some(crate::annotate::Shape::Blur { a, b, .. }) => {
                             (a.0 - b.0).abs() < 3.0 && (a.1 - b.1).abs() < 3.0
                         }
                         Some(crate::annotate::Shape::Freehand { points }) => {
@@ -3937,6 +4359,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     (lparam.0 & 0xFFFF) as i16 as i32,
                     ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
                 );
+                // A middle drag on a zoomed picture pans it.
+                if state.doc().zoom > 1.0 && in_rect(&state.preview_box, x, y) {
+                    state.pan_drag = Some(PanDrag {
+                        start: (x, y),
+                        scroll: state.doc().scroll,
+                        left_button: false,
+                    });
+                    SetCapture(hwnd);
+                    return LRESULT(0);
+                }
                 if let Some((index, _)) = tab_rects(state)
                     .into_iter()
                     .enumerate()
@@ -3947,8 +4379,56 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        windows::Win32::UI::WindowsAndMessaging::WM_MBUTTONUP => {
+            if let Some(state) = state_of(hwnd) {
+                if state.pan_drag.is_some_and(|pan| !pan.left_button) {
+                    state.pan_drag = None;
+                    let _ = ReleaseCapture();
+                }
+            }
+            LRESULT(0)
+        }
+        // Ctrl+wheel zooms around the cursor; the wheel alone scrolls a
+        // zoomed picture, sideways with Shift or a tilt wheel.
+        windows::Win32::UI::WindowsAndMessaging::WM_MOUSEWHEEL | WM_MOUSEHWHEEL_MESSAGE => {
+            if let Some(state) = state_of(hwnd) {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as f32;
+                let keys = (wparam.0 & 0xFFFF) as u32;
+                let mut pt = windows::Win32::Foundation::POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+                if !in_rect(&state.preview_box, pt.x, pt.y) {
+                    return LRESULT(0);
+                }
+                let notches = delta / 120.0;
+                if msg == WM_MOUSEHWHEEL_MESSAGE {
+                    pan_by(hwnd, state, notches * WHEEL_PAN, 0.0);
+                } else if keys & MK_CONTROL_FLAG != 0 {
+                    step_zoom(hwnd, state, notches, (pt.x, pt.y));
+                } else if keys & MK_SHIFT_FLAG != 0 {
+                    pan_by(hwnd, state, -notches * WHEEL_PAN, 0.0);
+                } else {
+                    pan_by(hwnd, state, 0.0, -notches * WHEEL_PAN);
+                }
+            }
+            LRESULT(0)
+        }
         WM_RBUTTONUP | WM_CONTEXTMENU => LRESULT(0),
         windows::Win32::UI::WindowsAndMessaging::WM_TIMER => {
+            if wparam.0 == ZOOM_SETTLE_TIMER {
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                    Some(hwnd),
+                    ZOOM_SETTLE_TIMER,
+                );
+                if let Some(state) = state_of(hwnd) {
+                    // The zoom has settled: build the working bitmap it needs.
+                    rebuild_preview(state);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                return LRESULT(0);
+            }
             if let Some(state) = state_of(hwnd) {
                 if state.custom_size_edit.is_some() {
                     state.caret_on = !state.caret_on;
@@ -4087,7 +4567,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // chip does.
                 if state.doc().crop_edit.is_some() {
                     match wparam.0 as u16 {
-                        v if v == VK_ESCAPE.0 || (ctrl_down && v == b'Z' as u16) => {
+                        v if v == VK_ESCAPE.0
+                            || (ctrl_down && crate::editing::is_history_key(v)) =>
+                        {
                             cancel_crop(state);
                             state.tool = None;
                             rebuild_preview(state);
@@ -4154,6 +4636,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         activate(hwnd, state, Ctl::Save);
                         return LRESULT(0);
                     }
+                    // Zoom: Ctrl+Plus and Ctrl+Minus (either row), Ctrl+0
+                    // back to the fit.
+                    if let Some(steps) = zoom_key_steps(key) {
+                        let centre = pane_centre(state);
+                        if steps == 0.0 {
+                            set_zoom(hwnd, state, 1.0, centre);
+                        } else {
+                            step_zoom(hwnd, state, steps, centre);
+                        }
+                        return LRESULT(0);
+                    }
                     // Ctrl+1..8 pick a tab directly, Ctrl+9 the last one,
                     // matching every browser.
                     if (b'1' as u16..=b'9' as u16).contains(&key) {
@@ -4172,8 +4665,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             // style controls all retarget the annotation while
                             // it is being typed, so the whole pre-edit state
                             // has to come back. The step pushed when the edit
-                            // began holds exactly that.
-                            state.doc_mut().undo();
+                            // began holds exactly that, and it is not a step
+                            // anyone wants to redo.
+                            state.doc_mut().revert();
                             if reedit && i < state.doc_mut().anns.len() {
                                 state.doc_mut().selected = Some(i);
                             }
@@ -4206,9 +4700,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                     // Ctrl+Z. A slider drag lives on State rather than the
                     // document, so it is guarded here instead of in undo().
-                    0x5A if ctrl_down && state.dragging.is_none() => {
+                    // Ctrl+Shift+Z and Ctrl+Y redo.
+                    0x5A | 0x59 if ctrl_down && state.dragging.is_none() => {
                         commit_editing(state);
-                        if state.doc_mut().undo() {
+                        let stepped =
+                            if crate::editing::is_redo_key(wparam.0 as u16, shift_key_down()) {
+                                state.doc_mut().redo()
+                            } else {
+                                state.doc_mut().undo()
+                            };
+                        if stepped {
                             rebuild_preview(state);
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
@@ -4320,7 +4821,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let _ = GetCursorPos(&mut pt);
                     let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
                     let raw = to_raw(state, pt.x, pt.y);
-                    let id = if state.doc_mut().text_select.is_some() {
+                    let id = if state.pan_drag.is_some() {
+                        windows::Win32::UI::WindowsAndMessaging::IDC_SIZEALL
+                    } else if state.doc_mut().text_select.is_some() {
                         if raw.is_some() && in_rect(&state.preview_box, pt.x, pt.y) {
                             windows::Win32::UI::WindowsAndMessaging::IDC_IBEAM
                         } else {
@@ -4853,13 +5356,25 @@ fn layout_column(
 
 /// Build the per-capture half of the editor: preview sources and the starting
 /// matte choices.
-fn build_document(raw: RgbaImage, styles: Vec<Style>, initial: usize, title: String) -> Document {
+fn build_document(
+    raw: RgbaImage,
+    styles: Vec<Style>,
+    initial: usize,
+    title: String,
+    remember_framing: bool,
+) -> Document {
     // Provisional preview source. The pane's real size is not known until the
     // window has been created and sized, and `ensure_preview_source` grows
     // this to match before the first paint. Opening at a modest size keeps
     // that first frame cheap on a large capture.
     const PREVIEW_INITIAL: u32 = 1200;
     let (small, scale, small_fast, metric_fast) = preview_sources(&raw, PREVIEW_INITIAL);
+    let cfg = Config::load();
+    let (pad_factor, aspect_idx) = if remember_framing {
+        cfg.framing()
+    } else {
+        (compose::DEFAULT_PAD_FACTOR, 0)
+    };
     static NEXT_DOC_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     Document {
         id: NEXT_DOC_ID.fetch_add(1, Ordering::Relaxed),
@@ -4876,9 +5391,13 @@ fn build_document(raw: RgbaImage, styles: Vec<Style>, initial: usize, title: Str
         fast_preview: false,
         styles,
         sel: initial,
-        pad_factor: compose::DEFAULT_PAD_FACTOR,
-        aspect_idx: 0,
-        output_max_edge: Config::load().output_max_edge,
+        pad_factor,
+        aspect_idx,
+        remember_framing,
+        zoom: 1.0,
+        scroll: (0.0, 0.0),
+        source_zoomed: false,
+        output_max_edge: cfg.output_max_edge,
         preview: Vec::new(),
         preview_w: 1,
         preview_h: 1,
@@ -4958,9 +5477,31 @@ fn tab_for_digit(digit: usize, count: usize) -> Option<usize> {
     (target < count).then_some(target)
 }
 
+/// Ctrl+key zoom: Plus zooms in, Minus out, 0 back to the fit (returned as
+/// zero steps). Both rows of keys, and the number pad.
+fn zoom_key_steps(key: u16) -> Option<f32> {
+    match key {
+        // VK_OEM_PLUS ("=" and "+"), VK_ADD
+        0xBB | 0x6B => Some(1.0),
+        // VK_OEM_MINUS, VK_SUBTRACT
+        0xBD | 0x6D => Some(-1.0),
+        // "0" and number pad 0
+        0x30 | 0x60 => Some(0.0),
+        _ => None,
+    }
+}
+
 /// The control a bare key press activates: A, R, T, B and P arm tools and
 /// 1 to 4 pick a colour. A chord is never one of these, so Ctrl+A, Ctrl+R,
 /// Ctrl+T, Ctrl+B and Ctrl+P (and AltGr combinations) leave the tools alone.
+fn shift_key_down() -> bool {
+    unsafe {
+        windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
+            windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0 as i32,
+        ) < 0
+    }
+}
+
 fn key_shortcut(key: u16, ctrl: bool, alt: bool) -> Option<Ctl> {
     if ctrl || alt {
         return None;
@@ -5033,7 +5574,7 @@ unsafe fn confirm_close(hwnd: HWND, state: &mut State, ids: &[u64]) -> bool {
         let Some(doc) = state.docs.iter().find(|doc| doc.id == id) else {
             continue;
         };
-        let img = final_image_of(doc, state.export_scale);
+        let img = final_image_of(doc);
         let saved = output::save_png(
             &img,
             doc.styles[doc.sel].name,
@@ -5141,7 +5682,22 @@ pub fn open(
     monitor: HMONITOR,
     title: String,
 ) -> Result<()> {
-    let document = build_document(raw, styles, initial, title);
+    open_document(build_document(raw, styles, initial, title, true), monitor)
+}
+
+/// Open a finished file from History. Copying it does not change the matte,
+/// padding or aspect the next capture starts with.
+pub fn reopen(
+    raw: RgbaImage,
+    styles: Vec<Style>,
+    initial: usize,
+    monitor: HMONITOR,
+    title: String,
+) -> Result<()> {
+    open_document(build_document(raw, styles, initial, title, false), monitor)
+}
+
+fn open_document(document: Document, monitor: HMONITOR) -> Result<()> {
     unsafe {
         let existing = HWND(WINDOW.load(Ordering::SeqCst) as *mut _);
         if !existing.0.is_null() && IsWindow(Some(existing)).as_bool() {
@@ -5190,7 +5746,6 @@ fn create_window(document: Document, monitor: HMONITOR) -> Result<()> {
     let mut state = Box::new(State {
         docs: vec![document],
         active: 0,
-        export_scale: Config::load().export_scale,
         controls: initial_layout.controls,
         tab_strip: initial_layout.tab_strip,
         preview_box: initial_layout.preview_box,
@@ -5209,6 +5764,8 @@ fn create_window(document: Document, monitor: HMONITOR) -> Result<()> {
         size_idx: 1,
         caption_size: 1.75,
         caption_style: crate::annotate::TextStyle::Box,
+        redact_solid: false,
+        pan_drag: None,
         caption_box_opacity: 0.68,
         custom_size_edit: None,
         copy_hint: None,
@@ -5313,8 +5870,7 @@ mod tests {
         persist_and_copy_with, preview_draw_geometry, preview_sources, preview_target_edge,
         redacted, render_final, resize_crop, share_upload_idle, start_share_upload, tab_for_digit,
         tool_after_pick, translate_ann, Crop, CropDrag, Ctl, CustomInput, CustomSizeEdit,
-        FinishError, History, OcrCompletion, TextInput, TextSelect, ASPECTS, CROP_TOOL,
-        HISTORY_LIMIT, MIN_CROP, TOOLS,
+        FinishError, OcrCompletion, TextInput, TextSelect, ASPECTS, CROP_TOOL, MIN_CROP, TOOLS,
     };
     use image::{Rgba, RgbaImage};
     use windows::Win32::Foundation::RECT;
@@ -5473,60 +6029,6 @@ mod tests {
             rect,
             line,
         }
-    }
-
-    #[test]
-    fn undo_restores_the_state_from_before_each_edit() {
-        let mut history = History::default();
-        let one = vec![blur((0.0, 0.0), (10.0, 10.0))];
-        let two = vec![
-            blur((0.0, 0.0), (10.0, 10.0)),
-            blur((5.0, 5.0), (20.0, 20.0)),
-        ];
-
-        history.push(&[], 1, None);
-        history.push(&one, 1, None);
-        history.push(&two, 3, None);
-        assert_eq!(history.depth(), 3);
-
-        // Each undo hands back the state recorded before that edit, newest
-        // first, and the badge counter travels with it.
-        let step = history.undo().unwrap();
-        assert_eq!(step.anns.len(), 2);
-        assert_eq!(step.counter_next, 3);
-        assert_eq!(history.undo().unwrap().anns.len(), 1);
-        assert_eq!(history.undo().unwrap().anns.len(), 0);
-        assert!(history.undo().is_none());
-    }
-
-    #[test]
-    fn a_discarded_step_is_not_undoable() {
-        let mut history = History::default();
-        history.push(&[], 1, None);
-        // A click that drew nothing pushes, then takes it back.
-        history.push(&[blur((0.0, 0.0), (1.0, 1.0))], 1, None);
-        history.discard();
-        assert_eq!(history.depth(), 1);
-        assert_eq!(history.undo().unwrap().anns.len(), 0);
-        assert!(history.undo().is_none());
-        // Discarding an empty stack is a no-op, not a panic.
-        history.discard();
-    }
-
-    #[test]
-    fn history_forgets_the_oldest_steps_past_the_limit() {
-        let mut history = History::default();
-        for n in 0..HISTORY_LIMIT + 10 {
-            history.push(&vec![blur((0.0, 0.0), (1.0, 1.0)); n], 1, None);
-        }
-        assert_eq!(history.depth(), HISTORY_LIMIT);
-        // The newest step survives; the oldest reachable one is the tenth.
-        assert_eq!(history.undo().unwrap().anns.len(), HISTORY_LIMIT + 9);
-        let mut last = 0;
-        while let Some(step) = history.undo() {
-            last = step.anns.len();
-        }
-        assert_eq!(last, 10);
     }
 
     /// Screen size to editor client size, through the same rule the window
@@ -5907,7 +6409,6 @@ mod tests {
             (crop.x as f32, crop.y as f32),
             &plain,
             (0.14, None),
-            1,
             crate::output::OUTPUT_ORIGINAL,
         );
 
@@ -5936,7 +6437,6 @@ mod tests {
             (0.0, 0.0),
             &plain,
             (0.14, None),
-            1,
             crate::output::OUTPUT_ORIGINAL,
         );
         assert_eq!(exported.dimensions(), (120, 80));
@@ -5978,7 +6478,6 @@ mod tests {
             (0.0, 0.0),
             &aurora_style(),
             (crate::compose::DEFAULT_PAD_FACTOR, Some(16.0 / 9.0)),
-            1,
             crate::output::OUTPUT_ORIGINAL,
         );
         let pixels = exported.width() as u64 * exported.height() as u64;
@@ -6003,7 +6502,6 @@ mod tests {
             (0.0, 0.0),
             &aurora_style(),
             (crate::compose::DEFAULT_PAD_FACTOR, Some(16.0 / 9.0)),
-            1,
             crate::output::OUTPUT_EMAIL,
         );
         assert!(
@@ -6018,7 +6516,6 @@ mod tests {
             crate::compose::DEFAULT_PAD_FACTOR,
             Some(16.0 / 9.0),
             true,
-            1,
             crate::output::OUTPUT_EMAIL,
         );
         assert_eq!(exported.dimensions(), (plan.canvas_w, plan.canvas_h));
@@ -6050,7 +6547,6 @@ mod tests {
             (0.0, 0.0),
             &plain_style(),
             (0.14, None),
-            2,
             crate::output::OUTPUT_ORIGINAL,
         );
         let batch = crate::compose::export(
@@ -6058,10 +6554,9 @@ mod tests {
             &plain_style(),
             0.14,
             None,
-            2,
             crate::output::OUTPUT_ORIGINAL,
         );
-        assert_eq!(copy.dimensions(), (800, 450));
+        assert_eq!(copy.dimensions(), (400, 225));
         assert_eq!(batch.dimensions(), copy.dimensions());
     }
 
@@ -6074,43 +6569,24 @@ mod tests {
             (0.0, 0.0),
             &plain_style(),
             (0.14, None),
-            2,
             crate::output::OUTPUT_ORIGINAL,
         );
-        let shown = final_size(
-            400,
-            225,
-            true,
-            0.14,
-            None,
-            2,
-            crate::output::OUTPUT_ORIGINAL,
-        );
-        assert_eq!(shown, (800, 450));
+        let shown = final_size(400, 225, true, 0.14, None, crate::output::OUTPUT_ORIGINAL);
+        assert_eq!(shown, (400, 225));
         assert_eq!(shown, copy.dimensions());
     }
 
     #[test]
-    fn confirming_custom_size_from_plain_original_keeps_the_supersampled_export() {
+    fn confirming_custom_size_from_plain_original_keeps_the_native_export() {
         let raw = RgbaImage::from_pixel(400, 225, Rgba([24, 32, 48, 255]));
-        let shown = final_size(
-            400,
-            225,
-            true,
-            0.14,
-            None,
-            2,
-            crate::output::OUTPUT_ORIGINAL,
-        );
-        let scale = crate::compose::export_super_scale(400, 225, 2);
-        let composed = (400 * scale, 225 * scale);
-        assert_eq!(shown, (800, 450));
-        assert_eq!(composed, shown);
+        let shown = final_size(400, 225, true, 0.14, None, crate::output::OUTPUT_ORIGINAL);
+        let composed = (400, 225);
+        assert_eq!(shown, composed);
         let committed = custom_size_initial(0, composed, shown);
-        assert_eq!(committed, 800);
+        assert_eq!(committed, 400);
         assert_eq!(
             custom_size_value(&committed.to_string(), composed),
-            Some(800)
+            Some(400)
         );
         let confirmed = render_final(
             &raw,
@@ -6118,7 +6594,6 @@ mod tests {
             (0.0, 0.0),
             &plain_style(),
             (0.14, None),
-            2,
             committed,
         );
         assert_eq!(confirmed.dimensions(), shown);
@@ -6142,7 +6617,6 @@ mod tests {
             false,
             crate::compose::DEFAULT_PAD_FACTOR,
             Some(16.0 / 9.0),
-            1,
             crate::output::OUTPUT_ORIGINAL,
         );
         let long = shown.0.max(shown.1);
@@ -6292,7 +6766,7 @@ mod tests {
 
     fn blur(a: (f32, f32), b: (f32, f32)) -> Annotation {
         Annotation {
-            shape: Shape::Blur { a, b },
+            shape: Shape::Blur { a, b, solid: false },
             color: 0,
             size: 1.0,
             text_style: TextStyle::Shadow,
@@ -6584,7 +7058,8 @@ mod tests {
         assert_eq!(
             annotation_tool_index(&Shape::Blur {
                 a: (0.0, 0.0),
-                b: (1.0, 1.0)
+                b: (1.0, 1.0),
+                solid: true,
             }),
             6
         );
@@ -6903,7 +7378,6 @@ mod wave1_editor_tests {
             (0.0, 0.0),
             &style,
             (PAD, None),
-            1,
             crate::output::OUTPUT_ORIGINAL,
         );
         assert_eq!(preview.dimensions(), exported.dimensions());
@@ -7000,7 +7474,7 @@ mod wave1_editor_tests {
     fn document() -> super::Document {
         let raw = RgbaImage::from_pixel(64, 48, Rgba([40, 40, 40, 255]));
         let styles = crate::style::variants(&raw);
-        build_document(raw, styles, 0, "test".into())
+        build_document(raw, styles, 0, "test".into(), true)
     }
 
     #[test]
@@ -7032,6 +7506,39 @@ mod wave1_editor_tests {
         assert!(doc.has_unsaved_edits());
         assert!(doc.undo());
         assert!(!doc.has_unsaved_edits());
+    }
+
+    #[test]
+    fn redo_brings_back_an_undone_annotation_and_its_unsaved_state() {
+        let mut doc = document();
+        doc.push_history();
+        doc.anns.push(line((1.0, 1.0), (30.0, 30.0)));
+        assert!(doc.undo());
+        assert!(doc.anns.is_empty());
+        assert!(doc.redo());
+        assert_eq!(doc.anns.len(), 1);
+        assert!(doc.has_unsaved_edits());
+        assert!(!doc.redo());
+        // Abandoning an edit is not undo: it leaves nothing to redo.
+        doc.push_history();
+        doc.anns.push(line((2.0, 2.0), (9.0, 9.0)));
+        assert!(doc.revert());
+        assert_eq!(doc.anns.len(), 1);
+        assert!(!doc.redo());
+    }
+
+    #[test]
+    fn a_discarded_step_leaves_nothing_to_undo_and_keeps_redo() {
+        let mut doc = document();
+        doc.push_history();
+        doc.anns.push(line((1.0, 1.0), (30.0, 30.0)));
+        assert!(doc.undo());
+        // A click that drew nothing: pushed, then discarded.
+        doc.push_history();
+        doc.discard_history();
+        assert!(!doc.undo(), "the discarded step was still undoable");
+        assert!(doc.redo(), "the discard cost the redo");
+        assert_eq!(doc.anns.len(), 1);
     }
 
     #[test]
@@ -7068,5 +7575,132 @@ mod wave1_editor_tests {
         let three = unsaved_prompt(3);
         assert!(three.starts_with("3 screenshots have edits"));
         assert!(three.ends_with("Save them before closing?"));
+    }
+}
+
+#[cfg(test)]
+mod zoom_tests {
+    use super::{
+        axis_origin, clamp_scroll, stepped_zoom, visible_source, zoom_key_steps, zoom_limit,
+        zoom_scroll, zoomed_geometry, zoomed_target_edge, ZOOM_MAX,
+    };
+    use windows::Win32::Foundation::RECT;
+
+    const PANE: RECT = RECT {
+        left: 100,
+        top: 50,
+        right: 900,
+        bottom: 650,
+    };
+
+    #[test]
+    fn at_one_the_zoom_is_the_fit() {
+        let fit = (150, 50, 0.5, 700, 600);
+        assert_eq!(zoomed_geometry(fit, PANE, 1.0, (40.0, 40.0)), fit);
+    }
+
+    #[test]
+    fn a_zoomed_axis_that_still_fits_stays_centred_and_one_that_overflows_scrolls() {
+        // 700 x 600 fit, doubled: 1400 x 1200 in an 800 x 600 pane.
+        let fit = (150, 50, 0.5, 700, 600);
+        let (x, y, scale, w, h) = zoomed_geometry(fit, PANE, 2.0, (0.0, 0.0));
+        assert_eq!((w, h), (1400, 1200));
+        assert_eq!((x, y), (100, 50));
+        assert!((scale - 1.0).abs() < 1e-6);
+        let (x, y, ..) = zoomed_geometry(fit, PANE, 2.0, (250.0, 100.0));
+        assert_eq!((x, y), (-150, -50));
+        // Scrolled past the end, it stops with the far edge on the pane's.
+        let (x, y, ..) = zoomed_geometry(fit, PANE, 2.0, (5000.0, 5000.0));
+        assert_eq!((x + 1400, y + 1200), (900, 650));
+        // A narrow picture zoomed a little is still centred across.
+        assert_eq!(axis_origin(100, 800, 600.0, 300.0), 200);
+    }
+
+    #[test]
+    fn scroll_never_leaves_a_gap() {
+        assert_eq!(clamp_scroll(800, 1400.0, -20.0), 0.0);
+        assert_eq!(clamp_scroll(800, 1400.0, 900.0), 600.0);
+        assert_eq!(clamp_scroll(800, 500.0, 50.0), 0.0);
+    }
+
+    #[test]
+    fn zooming_keeps_the_point_under_the_cursor_still() {
+        let (start, view, fit_drawn) = (100, 800, 700.0);
+        for (from, to, anchor) in [
+            ((1.0, 0.0), 2.0, 300),
+            ((2.0, 250.0), 3.5, 640),
+            ((4.0, 1200.0), 1.6, 500),
+        ] {
+            let before = axis_origin(start, view, fit_drawn * from.0, from.1) as f32;
+            let along = (anchor as f32 - before) / (fit_drawn * from.0);
+            let scroll = zoom_scroll(start, view, fit_drawn, from, to, anchor);
+            let after = axis_origin(start, view, fit_drawn * to, scroll) as f32;
+            let still = after + along * fit_drawn * to;
+            assert!(
+                (still - anchor as f32).abs() <= 1.5,
+                "from {from:?} to {to}: {still} drifted from {anchor}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_zoomed_working_bitmap_grows_within_its_budget() {
+        // At the fit, nothing changes.
+        assert_eq!(zoomed_target_edge(1700, 1.0, 1920, 19_000), 1700);
+        // A tall scroll zoomed 6x wants 10,200 px and gets it.
+        assert_eq!(zoomed_target_edge(1700, 6.0, 1920, 19_000), 10_200);
+        // Further than the 16 MP budget allows, it stops there.
+        let edge = zoomed_target_edge(1700, 20.0, 1920, 19_000);
+        let short = edge as f64 * 1920.0 / 19_000.0;
+        assert!(edge as f64 * short <= 16_000_000.0 * 1.001, "{edge}");
+        assert!(edge > 10_200);
+        // Never past the capture's own size.
+        assert_eq!(zoomed_target_edge(1200, 8.0, 1600, 900), 1600);
+    }
+
+    #[test]
+    fn zoom_stops_at_eight_screen_pixels_a_capture_pixel() {
+        // A 19,000 px page fitted at 5%: 160x is the limit, capped at 64.
+        assert_eq!(zoom_limit(0.05, 1.0), ZOOM_MAX);
+        // Shown at 50%: 16x.
+        assert!((zoom_limit(0.5, 1.0) - 16.0).abs() < 1e-4);
+        // Already magnified past 8x: no zoom at all.
+        assert_eq!(zoom_limit(10.0, 1.0), 1.0);
+    }
+
+    #[test]
+    fn wheel_steps_snap_back_to_the_fit_and_respect_the_limit() {
+        assert!((stepped_zoom(1.0, 1.0, 16.0) - 1.25).abs() < 1e-4);
+        assert_eq!(stepped_zoom(1.25, -1.0, 16.0), 1.0);
+        assert_eq!(stepped_zoom(1.0, -3.0, 16.0), 1.0);
+        assert_eq!(stepped_zoom(15.0, 2.0, 16.0), 16.0);
+    }
+
+    #[test]
+    fn only_the_visible_part_of_a_zoomed_bitmap_is_blitted() {
+        // A 1000 x 800 bitmap drawn at 4000 x 3200, scrolled so the pane
+        // shows from (1000, 600) on screen.
+        let (src, screen) =
+            visible_source((-900, -550, 4000, 3200), (1000, 800), PANE).expect("visible");
+        assert_eq!(src, (250, 150, 450, 300));
+        // The source rect lands on a screen rect that covers the pane.
+        assert!(screen.left <= PANE.left && screen.top <= PANE.top);
+        assert!(screen.right >= PANE.right && screen.bottom >= PANE.bottom);
+        // Fully inside the pane, it is the whole bitmap.
+        let (whole, _) = visible_source((150, 50, 700, 600), (1400, 1200), PANE).unwrap();
+        assert_eq!(whole, (0, 0, 1400, 1200));
+        // Scrolled entirely out of view, there is nothing to draw.
+        assert!(visible_source((1000, 50, 700, 600), (700, 600), PANE).is_none());
+    }
+
+    #[test]
+    fn zoom_keys_are_plus_minus_and_zero_on_both_rows() {
+        assert_eq!(zoom_key_steps(0xBB), Some(1.0));
+        assert_eq!(zoom_key_steps(0x6B), Some(1.0));
+        assert_eq!(zoom_key_steps(0xBD), Some(-1.0));
+        assert_eq!(zoom_key_steps(0x6D), Some(-1.0));
+        assert_eq!(zoom_key_steps(0x30), Some(0.0));
+        assert_eq!(zoom_key_steps(0x60), Some(0.0));
+        assert_eq!(zoom_key_steps(0x31), None);
     }
 }

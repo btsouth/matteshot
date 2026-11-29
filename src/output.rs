@@ -11,7 +11,8 @@ use windows::Win32::Foundation::{
     CloseHandle, GlobalFree, ERROR_INVALID_PARAMETER, HANDLE, HWND, STILL_ACTIVE,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
@@ -374,6 +375,34 @@ pub fn to_clipboard(img: &RgbaImage, file: Option<&Path>) -> Result<()> {
     }
 }
 
+/// Windows' clipboard change counter. Read right after a write, it names
+/// that write: anything copied since has a different number.
+pub fn clipboard_sequence() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// Whether the clipboard still holds the write `written` was read after.
+/// Zero is what Windows returns when it cannot say, so it never matches.
+fn clipboard_unchanged(written: u32, now: u32) -> bool {
+    written != 0 && written == now
+}
+
+/// Empty the clipboard, but only while it still holds the write `written`
+/// was read after. Something the user copied since is theirs to keep.
+pub fn clear_clipboard_if_unchanged(written: u32) -> Result<bool> {
+    if written == 0 {
+        return Ok(false);
+    }
+    // Open the clipboard first so no other app can write between checking the
+    // sequence number and emptying it.
+    let _clipboard = open_clipboard()?;
+    if !clipboard_unchanged(written, clipboard_sequence()) {
+        return Ok(false);
+    }
+    unsafe { EmptyClipboard() }.context("empty clipboard")?;
+    Ok(true)
+}
+
 /// `source` is whatever the capture is already labeled by — the captured
 /// window's title, or a region's size — purely for the history browser to
 /// show later; it never affects the file itself.
@@ -606,6 +635,15 @@ pub fn open_url(url: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_the_write_we_made_is_cleared() {
+        assert!(super::clipboard_unchanged(42, 42));
+        // Someone copied something after us.
+        assert!(!super::clipboard_unchanged(42, 43));
+        // Windows could not report a number.
+        assert!(!super::clipboard_unchanged(0, 0));
+    }
+
     use super::*;
     use image::{GenericImageView, Rgba};
 

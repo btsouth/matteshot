@@ -14,7 +14,9 @@ layout/DPI, theme, and audio mode with the result.
 - [ ] Hover selects the expected window, including maximized windows and the taskbar.
 - [ ] Window, region, screen, record, and scroll modes match their toolbar shortcuts.
 - [ ] A cross-monitor region has the expected bounds and DPI on both displays.
-- [ ] Esc restores the desktop without saving, copying, or leaving a surface behind.
+- [ ] Esc restores the desktop without saving, copying, or leaving a surface behind. Esc during a drag drops only the drag; a second Esc closes.
+- [ ] Dragging a region shows a pixel loupe that tracks the corner; holding Space moves the whole selection and it stops at the screen edges. Releasing Space resizes again.
+- [ ] A capture shortcut set in Settings (for example Ctrl+Shift+S) opens the overlay like PrtScn; Backspace on the chip goes back to PrtScn only. A combo another app owns shows In use.
 - [ ] PrtScn from the picker or either editor returns to capture and replaces only the pending shot.
 - [ ] Alt+PrtScn, Win+PrtScn and Win+Alt+PrtScn do what Windows does with them and do not open the overlay.
 - [ ] Hold Shift, Ctrl, Alt or Win, open the overlay (tray click for the last three), release the key while it is up, then finish or cancel: the modifier is not stuck afterwards (typing a letter types it).
@@ -28,6 +30,9 @@ layout/DPI, theme, and audio mode with the result.
 - [ ] T opens the selected variant in the tweak editor.
 - [ ] P pins the raw capture; C copies recognized text; both leave the picker cleanly.
 - [ ] Esc keeps the successful background auto-copy, and paste matches the preselected matte.
+- [ ] Del discards: no new file in the captures folder, no History row, and the clipboard no longer holds the capture (something copied after it is left alone).
+- [ ] T opens the editor and the clipboard no longer holds the unedited capture; Win+V may still list it from before.
+- [ ] Padding and aspect copied from the editor are what the next picker and auto-copy use. Copying a capture reopened from History does not change them or the matte.
 - [ ] A second PrtScn can capture the picker itself; cancelling the new overlay returns to the picker.
 - [ ] A wide capture (the taskbar) stacks the variants into rows and stays inside one monitor.
 
@@ -43,6 +48,9 @@ layout/DPI, theme, and audio mode with the result.
 - [ ] Text accepts Unicode, can be re-edited, and preserves its style after matte/aspect changes.
 - [ ] OCR selection tracks words after matte, padding, aspect, and window-size changes.
 - [ ] Pixelated words cannot be selected or copied through the redaction.
+- [ ] Blur with Solid paints an opaque box; Mosaic blocks scale with the box, so a line of text on a 200% capture is two rows of blocks. Switching the style on a selected redaction is one undo step.
+- [ ] Ctrl+Y and Ctrl+Shift+Z redo what Ctrl+Z undid, in both editors; a new edit after an undo clears redo.
+- [ ] On a 19,000 px scroll capture, Ctrl+wheel zooms around the cursor up to eight screen pixels a capture pixel, the badge shows the scale, the picture sharpens a moment after the wheel stops, and annotations drawn while zoomed land where they were drawn in the export. Clicks on the side panel while zoomed reach the controls, not the picture.
 - [ ] Copy keeps the active tab open with a brief confirmation (or closes it when the Settings toggle is off); Save closes only the active tab after output succeeds.
 - [ ] A tall scroll capture with 16:9 or 1:1 Copy/Save stays responsive and lands at Email/Compact/Original size; Original reports a ~4K-class frame, not a 35k-wide canvas.
 - [ ] If saving or clipboard copy fails, the error is visible and the active tab remains open.

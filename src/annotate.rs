@@ -1,5 +1,5 @@
 //! Annotation rendering: arrows, freehand strokes, boxes, text, and
-//! pixelate-redaction, drawn on
+//! redaction (mosaic or solid), drawn on
 //! the content layer in raw-image coordinates so they survive framing
 //! changes and export at any scale.
 
@@ -49,9 +49,11 @@ pub enum Shape {
         pos: (f32, f32),
         text: String,
     },
+    /// Redaction box: a coarse mosaic, or with `solid` an opaque fill.
     Blur {
         a: (f32, f32),
         b: (f32, f32),
+        solid: bool,
     },
     /// Numbered step badge.
     Counter {
@@ -167,23 +169,53 @@ fn triangle(img: &mut RgbaImage, p: [(f32, f32); 3], color: [u8; 3]) {
     }
 }
 
-fn pixelate(img: &mut RgbaImage, a: (f32, f32), b: (f32, f32), block: u32) {
-    let (w, h) = (img.width() as i32, img.height() as i32);
-    let x0 = (a.0.min(b.0) as i32).clamp(0, w);
-    let x1 = (a.0.max(b.0) as i32).clamp(0, w);
-    let y0 = (a.1.min(b.1) as i32).clamp(0, h);
-    let y1 = (a.1.max(b.1) as i32).clamp(0, h);
-    let block = block.max(4) as i32;
-    let mut by = y0;
-    while by < y1 {
-        let mut bx = x0;
-        let bh = (by + block).min(y1);
-        while bx < x1 {
-            let bw = (bx + block).min(x1);
+/// Colour of a solid redaction: opaque and the same for every capture, so
+/// nothing about what is underneath can be read from it.
+pub const REDACT_FILL: Rgba<u8> = Rgba([18, 18, 20, 255]);
+
+/// The pixel span a redaction covers, rounded outward so a fractional edge
+/// can never leave a sliver of the original showing.
+fn redaction_span(a: f32, b: f32, limit: u32) -> (u32, u32) {
+    let lo = a.min(b).floor().clamp(0.0, limit as f32) as u32;
+    let hi = a.max(b).ceil().clamp(0.0, limit as f32) as u32;
+    (lo, hi)
+}
+
+/// Mosaic block edge for a redaction box.
+///
+/// A fixed block leaves several blocks per glyph on HiDPI captures or large
+/// text, and that is where tools like Depix recover the words by matching
+/// block averages against rendered candidates. Tying the block to the box
+/// instead (at least half its shorter side) keeps whatever was under it down
+/// to a couple of blocks across its height, whatever the scale.
+pub fn mosaic_block(width: u32, height: u32, floor: u32) -> u32 {
+    (width.min(height) / 2).max(floor).max(4)
+}
+
+/// Split `len` pixels into `count` near-equal runs, so the last block is not
+/// a 1 px strip averaged over almost nothing.
+fn block_edges(start: u32, len: u32, block: u32) -> impl Iterator<Item = (u32, u32)> {
+    let count = len.div_ceil(block.max(1)).max(1);
+    (0..count).map(move |i| {
+        let lo = start + (i as u64 * len as u64 / count as u64) as u32;
+        let hi = start + ((i as u64 + 1) * len as u64 / count as u64) as u32;
+        (lo, hi)
+    })
+}
+
+fn pixelate(img: &mut RgbaImage, a: (f32, f32), b: (f32, f32), floor: u32) {
+    let (x0, x1) = redaction_span(a.0, b.0, img.width());
+    let (y0, y1) = redaction_span(a.1, b.1, img.height());
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let block = mosaic_block(x1 - x0, y1 - y0, floor);
+    for (by, bh) in block_edges(y0, y1 - y0, block) {
+        for (bx, bw) in block_edges(x0, x1 - x0, block) {
             let (mut r, mut g, mut b_, mut n) = (0u64, 0u64, 0u64, 0u64);
             for y in by..bh {
                 for x in bx..bw {
-                    let p = img.get_pixel(x as u32, y as u32);
+                    let p = img.get_pixel(x, y);
                     r += p[0] as u64;
                     g += p[1] as u64;
                     b_ += p[2] as u64;
@@ -196,13 +228,22 @@ fn pixelate(img: &mut RgbaImage, a: (f32, f32), b: (f32, f32), block: u32) {
                 let avg = Rgba([r as u8, g as u8, b as u8, 255]);
                 for y in by..bh {
                     for x in bx..bw {
-                        img.put_pixel(x as u32, y as u32, avg);
+                        img.put_pixel(x, y, avg);
                     }
                 }
             }
-            bx += block;
         }
-        by += block;
+    }
+}
+
+/// Opaque redaction: the box becomes one flat colour.
+fn redact_solid(img: &mut RgbaImage, a: (f32, f32), b: (f32, f32)) {
+    let (x0, x1) = redaction_span(a.0, b.0, img.width());
+    let (y0, y1) = redaction_span(a.1, b.1, img.height());
+    for y in y0..y1 {
+        for x in x0..x1 {
+            img.put_pixel(x, y, REDACT_FILL);
+        }
     }
 }
 
@@ -539,7 +580,8 @@ pub fn render_with_metric(
                     }
                 }
             }
-            Shape::Blur { a, b } => {
+            Shape::Blur { a, b, solid: true } => redact_solid(img, s(*a), s(*b)),
+            Shape::Blur { a, b, solid: false } => {
                 pixelate(img, s(*a), s(*b), (14.0 * metric_scale) as u32);
             }
             Shape::Text { pos, text } => {
@@ -572,7 +614,10 @@ pub fn render_with_metric(
 mod tests {
     use image::{Rgba, RgbaImage};
 
-    use super::{pixelate, render, Annotation, Shape, TextStyle};
+    use super::{
+        block_edges, mosaic_block, pixelate, redaction_span, render, Annotation, Shape, TextStyle,
+        REDACT_FILL,
+    };
 
     fn patterned_image() -> RgbaImage {
         RgbaImage::from_fn(12, 12, |x, y| {
@@ -610,7 +655,8 @@ mod tests {
         let mut forward = original.clone();
         let mut reversed = original.clone();
 
-        // A requested block smaller than four still uses the privacy floor.
+        // An 8 px box: the block is the privacy floor of four, and reversing
+        // the corners must not change the result.
         pixelate(&mut forward, (2.0, 2.0), (10.0, 10.0), 1);
         pixelate(&mut reversed, (10.0, 10.0), (2.0, 2.0), 1);
 
@@ -636,5 +682,94 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_mosaic_block_grows_with_the_box_not_a_fixed_size() {
+        // One line of 100% text: the floor decides.
+        assert_eq!(mosaic_block(300, 20, 14), 14);
+        // The same line captured at 200%: twice the block, so the glyphs
+        // stay about as many blocks across as before.
+        assert_eq!(mosaic_block(600, 40, 14), 20);
+        assert_eq!(mosaic_block(40, 600, 14), 20);
+        // A big heading.
+        assert_eq!(mosaic_block(900, 120, 14), 60);
+        // Never below the privacy floor.
+        assert_eq!(mosaic_block(3, 3, 0), 4);
+    }
+
+    #[test]
+    fn a_box_that_is_not_a_multiple_of_the_block_has_no_thin_remainder() {
+        // 30 px at a 14 px block used to be 14, 14 and a 2 px strip.
+        let runs: Vec<_> = block_edges(5, 30, 14).collect();
+        assert_eq!(runs, vec![(5, 15), (15, 25), (25, 35)]);
+        assert!(runs.iter().all(|(lo, hi)| hi - lo >= 10));
+        // Contiguous, starting and ending on the box.
+        let runs: Vec<_> = block_edges(0, 101, 20).collect();
+        assert_eq!(runs.first().unwrap().0, 0);
+        assert_eq!(runs.last().unwrap().1, 101);
+        assert!(runs.windows(2).all(|pair| pair[0].1 == pair[1].0));
+        assert!(runs.iter().all(|(lo, hi)| (16..=21).contains(&(hi - lo))));
+    }
+
+    #[test]
+    fn a_tall_hidpi_secret_keeps_at_most_two_block_rows() {
+        // A 40 px tall line of 200% text, 240 px long, every column unique.
+        let mut image = RgbaImage::from_fn(260, 60, |x, y| {
+            Rgba([
+                (x * 7 % 251) as u8,
+                (y * 13 % 251) as u8,
+                (x ^ y) as u8,
+                255,
+            ])
+        });
+        pixelate(&mut image, (10.0, 10.0), (250.0, 50.0), 14);
+        let mut distinct_rows = std::collections::HashSet::new();
+        for y in 10..50 {
+            distinct_rows.insert(*image.get_pixel(10, y));
+        }
+        assert!(
+            distinct_rows.len() <= 2,
+            "{} block rows",
+            distinct_rows.len()
+        );
+        let mut distinct_columns = std::collections::HashSet::new();
+        for x in 10..250 {
+            distinct_columns.insert(*image.get_pixel(x, 10));
+        }
+        // 240 px at a 20 px block: twelve blocks for the whole line.
+        assert!(distinct_columns.len() <= 12, "{}", distinct_columns.len());
+    }
+
+    #[test]
+    fn redaction_covers_fractional_edges_outward() {
+        assert_eq!(redaction_span(2.6, 9.2, 100), (2, 10));
+        assert_eq!(redaction_span(9.2, 2.6, 100), (2, 10));
+        assert_eq!(redaction_span(-5.0, 300.0, 100), (0, 100));
+    }
+
+    #[test]
+    fn solid_redaction_leaves_nothing_of_the_original() {
+        let original = patterned_image();
+        let mut image = original.clone();
+        let annotation = Annotation {
+            shape: Shape::Blur {
+                a: (2.5, 2.5),
+                b: (9.5, 9.5),
+                solid: true,
+            },
+            color: 0,
+            size: 1.0,
+            text_style: TextStyle::Shadow,
+            text_box_opacity: 1.0,
+        };
+        render(&mut image, &[annotation], 1.0, (0.0, 0.0), None);
+        for y in 2..10 {
+            for x in 2..10 {
+                assert_eq!(*image.get_pixel(x, y), REDACT_FILL, "({x}, {y})");
+            }
+        }
+        assert_eq!(image.get_pixel(1, 1), original.get_pixel(1, 1));
+        assert_eq!(image.get_pixel(10, 10), original.get_pixel(10, 10));
     }
 }

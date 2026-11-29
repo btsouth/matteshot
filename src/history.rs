@@ -2726,7 +2726,7 @@ unsafe fn open_in_editor(hwnd: HWND, monitor: HMONITOR, entry: &Entry) {
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Capture".to_string());
-    if let Err(error) = crate::tweak::open(raw, styles, none, monitor, title) {
+    if let Err(error) = crate::tweak::reopen(raw, styles, none, monitor, title) {
         warn(hwnd, "This capture could not be reopened.", &error);
     }
 }

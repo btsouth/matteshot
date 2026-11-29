@@ -135,44 +135,8 @@ impl Default for ComposeOpts {
     }
 }
 
-pub fn compose_scaled(window: &RgbaImage, style: &Style, metric_scale: f32) -> RgbaImage {
-    compose_with(
-        window,
-        style,
-        &ComposeOpts {
-            metric_scale,
-            ..Default::default()
-        },
-    )
-}
-
-/// Small captures are supersampled so a 400px window does not look mushy.
-/// Captures already at 1600px or more skip it.
-pub fn export_super_scale(width: u32, height: u32, export_scale: u32) -> u32 {
-    if width.max(height) >= 1600 {
-        1
-    } else {
-        export_scale.clamp(1, 4)
-    }
-}
-
-/// Plain (no-matte) pixels at export scale. Callers still apply
-/// `resize_to_max_edge` when an output-size cap is in play.
-pub fn scale_plain(raw: &RgbaImage, export_scale: u32) -> RgbaImage {
-    let scale = export_super_scale(raw.width(), raw.height(), export_scale);
-    if scale <= 1 {
-        return raw.clone();
-    }
-    image::imageops::resize(
-        raw,
-        raw.width() * scale,
-        raw.height() * scale,
-        image::imageops::FilterType::Lanczos3,
-    )
-}
-
-/// Export-path composite: applies supersampling before framing. Large
-/// captures skip upscaling — it only bloats files viewers have to shrink.
+/// Export-path composite. Content is never upscaled: a Lanczos upscale adds
+/// no detail, and the "None" matte is meant to be the raw screenshot.
 ///
 /// `max_edge` is the output-size cap (`0` = Original). Framing happens at
 /// the output size so a forced aspect cannot allocate a native padded
@@ -182,13 +146,11 @@ pub fn export(
     style: &Style,
     pad_factor: f32,
     aspect: Option<f32>,
-    export_scale: u32,
     max_edge: u32,
 ) -> RgbaImage {
     if is_plain(style) {
-        // Same small-capture supersample as the editor Copy/Save path.
         // Callers still apply `resize_to_max_edge`.
-        return scale_plain(raw, export_scale);
+        return raw.clone();
     }
     let plan = plan_framed_export(
         raw.width(),
@@ -196,7 +158,6 @@ pub fn export(
         pad_factor,
         aspect,
         true,
-        export_scale,
         max_edge,
     );
     let opts = ComposeOpts {
@@ -306,7 +267,7 @@ fn content_with_aspect(orig_w: u32, orig_h: u32, content_w: u32) -> (u32, u32) {
     (content_w, content_h)
 }
 
-/// Shrink (or supersample) content so the *framed* canvas fits `max_edge`
+/// Shrink content so the *framed* canvas fits `max_edge`
 /// and, when Original, a pixel budget: [`MAX_FRAMED_PIXELS`] with a forced
 /// aspect, [`MAX_NATIVE_FRAMED_PIXELS`] without one.
 ///
@@ -318,25 +279,18 @@ pub fn plan_framed_export(
     pad_factor: f32,
     aspect: Option<f32>,
     framed: bool,
-    export_scale: u32,
     max_edge: u32,
 ) -> FramePlan {
     let content_w = content_w.max(1);
     let content_h = content_h.max(1);
-    let super_scale = if !framed {
-        1
-    } else {
-        export_super_scale(content_w, content_h, export_scale)
-    };
     let max_pixels = match (framed && max_edge == 0, aspect) {
         (true, Some(_)) => MAX_FRAMED_PIXELS,
         (true, None) => MAX_NATIVE_FRAMED_PIXELS,
         (false, _) => 0,
     };
 
-    let native_w = content_w.saturating_mul(super_scale).max(1);
-    let native_h = content_h.saturating_mul(super_scale).max(1);
-    let native_metric = super_scale as f32;
+    let (native_w, native_h) = (content_w, content_h);
+    let native_metric = 1.0;
     let native_opts = ComposeOpts {
         metric_scale: native_metric,
         pad_factor,
@@ -703,9 +657,9 @@ pub fn blend_bgra_content(
 #[cfg(test)]
 mod tests {
     use super::{
-        compose_with, export, export_super_scale, framed_size, layout, plan_framed_export,
-        ComposeOpts, DEFAULT_PAD_FACTOR, MAX_FRAMED_PIXELS, MAX_NATIVE_FRAMED_PIXELS,
-        PAD_SLIDER_MAX, PAD_SLIDER_MIN,
+        compose_with, export, framed_size, layout, plan_framed_export, ComposeOpts,
+        DEFAULT_PAD_FACTOR, MAX_FRAMED_PIXELS, MAX_NATIVE_FRAMED_PIXELS, PAD_SLIDER_MAX,
+        PAD_SLIDER_MIN,
     };
     use crate::style::{Backdrop, Rgb, Style};
     use image::{Rgba, RgbaImage};
@@ -786,15 +740,8 @@ mod tests {
         assert_eq!(native, (35_200, 19_800));
         assert!(native.0 as u64 * native.1 as u64 > 600_000_000);
 
-        let original = plan_framed_export(
-            1920,
-            19_000,
-            DEFAULT_PAD_FACTOR,
-            Some(16.0 / 9.0),
-            true,
-            1,
-            0,
-        );
+        let original =
+            plan_framed_export(1920, 19_000, DEFAULT_PAD_FACTOR, Some(16.0 / 9.0), true, 0);
         let original_pixels = original.canvas_w as u64 * original.canvas_h as u64;
         assert!(
             original_pixels <= MAX_FRAMED_PIXELS,
@@ -811,7 +758,6 @@ mod tests {
             DEFAULT_PAD_FACTOR,
             Some(16.0 / 9.0),
             true,
-            1,
             1600,
         );
         assert!(
@@ -822,7 +768,7 @@ mod tests {
 
         // Auto aspect + Original keeps the tall page. The budget is for the
         // forced-aspect explosion, not for scroll captures in general.
-        let auto = plan_framed_export(1920, 19_000, DEFAULT_PAD_FACTOR, None, true, 1, 0);
+        let auto = plan_framed_export(1920, 19_000, DEFAULT_PAD_FACTOR, None, true, 0);
         assert_eq!((auto.content_w, auto.content_h), (1920, 19_000));
         assert!(auto.canvas_h >= 19_000);
         assert!(auto.canvas_w < 4_000);
@@ -835,7 +781,7 @@ mod tests {
         let native = framed_size(2560, 40_000, &ComposeOpts::default(), true);
         assert!(native.0 as u64 * native.1 as u64 > 130_000_000);
 
-        let plan = plan_framed_export(2560, 40_000, DEFAULT_PAD_FACTOR, None, true, 1, 0);
+        let plan = plan_framed_export(2560, 40_000, DEFAULT_PAD_FACTOR, None, true, 0);
         let pixels = plan.canvas_w as u64 * plan.canvas_h as u64;
         assert!(
             pixels <= MAX_NATIVE_FRAMED_PIXELS,
@@ -851,14 +797,14 @@ mod tests {
         assert!((ratio - 40_000.0 / 2560.0).abs() < 0.05, "ratio {ratio}");
 
         // A 4K-wide capture at the cap is held to the same budget.
-        let wide = plan_framed_export(3840, 40_000, DEFAULT_PAD_FACTOR, None, true, 1, 0);
+        let wide = plan_framed_export(3840, 40_000, DEFAULT_PAD_FACTOR, None, true, 0);
         assert!(wide.canvas_w as u64 * wide.canvas_h as u64 <= MAX_NATIVE_FRAMED_PIXELS);
     }
 
     #[test]
     fn ordinary_scroll_captures_stay_at_native_size() {
         for (w, h) in [(1920u32, 19_000u32), (2560, 15_000), (1280, 28_000)] {
-            let plan = plan_framed_export(w, h, DEFAULT_PAD_FACTOR, None, true, 1, 0);
+            let plan = plan_framed_export(w, h, DEFAULT_PAD_FACTOR, None, true, 0);
             assert_eq!((plan.content_w, plan.content_h), (w, h), "{w}x{h}");
             assert!((plan.metric_scale - 1.0).abs() < f32::EPSILON);
         }
@@ -868,16 +814,16 @@ mod tests {
     fn the_native_budget_leaves_capped_and_unframed_output_alone() {
         // An output-size cap is its own bound, and the plain style has no
         // canvas to budget.
-        let capped = plan_framed_export(2560, 40_000, DEFAULT_PAD_FACTOR, None, true, 1, 20_000);
+        let capped = plan_framed_export(2560, 40_000, DEFAULT_PAD_FACTOR, None, true, 20_000);
         assert!(capped.canvas_w.max(capped.canvas_h) <= 20_000);
         assert!(capped.canvas_h > 19_000, "{capped:?}");
-        let plain = plan_framed_export(2560, 40_000, DEFAULT_PAD_FACTOR, None, false, 1, 0);
+        let plain = plan_framed_export(2560, 40_000, DEFAULT_PAD_FACTOR, None, false, 0);
         assert_eq!((plain.content_w, plain.content_h), (2560, 40_000));
     }
 
     #[test]
     fn email_cap_shrinks_a_tall_auto_aspect_before_compose() {
-        let email = plan_framed_export(1920, 19_000, DEFAULT_PAD_FACTOR, None, true, 1, 1600);
+        let email = plan_framed_export(1920, 19_000, DEFAULT_PAD_FACTOR, None, true, 1600);
         assert!(
             email.canvas_w.max(email.canvas_h) <= 1600,
             "Email Auto planned {email:?}"
@@ -886,27 +832,19 @@ mod tests {
     }
 
     #[test]
-    fn small_captures_still_supersample_when_the_frame_fits() {
-        let plan = plan_framed_export(400, 225, DEFAULT_PAD_FACTOR, None, true, 2, 0);
-        assert_eq!((plan.content_w, plan.content_h), (800, 450));
-        assert!((plan.metric_scale - 2.0).abs() < 0.001);
-    }
+    fn small_captures_are_never_upscaled() {
+        let plan = plan_framed_export(400, 225, DEFAULT_PAD_FACTOR, None, true, 0);
+        assert_eq!((plan.content_w, plan.content_h), (400, 225));
+        assert!((plan.metric_scale - 1.0).abs() < 0.001);
 
-    #[test]
-    fn plain_export_supersamples_a_small_capture() {
+        // "None" is the raw screenshot, pixel for pixel.
         let raw = RgbaImage::from_pixel(400, 225, Rgba([24, 32, 48, 255]));
         let plain = Style {
             name: "None",
             backdrop: Backdrop::Plain,
         };
-        let exported = export(&raw, &plain, DEFAULT_PAD_FACTOR, None, 2, 0);
-        assert_eq!(exported.dimensions(), (800, 450));
-        assert_eq!(export_super_scale(400, 225, 2), 2);
-        assert_eq!(export_super_scale(1600, 900, 2), 1);
-
-        let large = RgbaImage::from_pixel(1600, 900, Rgba([24, 32, 48, 255]));
-        let large_out = export(&large, &plain, DEFAULT_PAD_FACTOR, None, 2, 0);
-        assert_eq!(large_out.dimensions(), (1600, 900));
+        let exported = export(&raw, &plain, DEFAULT_PAD_FACTOR, None, 0);
+        assert_eq!(exported, raw);
     }
 
     #[test]
@@ -922,15 +860,7 @@ mod tests {
         );
         // Ticket arithmetic: ~72_533 × 40_800 before the cap.
         assert!(native.0 as u64 * native.1 as u64 > 2_000_000_000);
-        let plan = plan_framed_export(
-            1920,
-            40_000,
-            DEFAULT_PAD_FACTOR,
-            Some(16.0 / 9.0),
-            true,
-            1,
-            0,
-        );
+        let plan = plan_framed_export(1920, 40_000, DEFAULT_PAD_FACTOR, Some(16.0 / 9.0), true, 0);
         assert!(plan.canvas_w as u64 * plan.canvas_h as u64 <= MAX_FRAMED_PIXELS);
     }
 }
