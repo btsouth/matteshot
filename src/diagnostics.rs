@@ -257,6 +257,15 @@ fn windows_version() -> String {
     format!("{product} {display} build {build}.{ubr}")
 }
 
+fn recent_events_from(contents: &str) -> String {
+    let lines: Vec<_> = contents.lines().collect();
+    lines[lines.len().saturating_sub(RECENT_LINES)..]
+        .iter()
+        .map(|line| without_paths(line))
+        .collect::<Vec<_>>()
+        .join("\r\n")
+}
+
 fn recent_events() -> String {
     let Some(path) = log_path() else {
         return "unavailable".into();
@@ -264,8 +273,7 @@ fn recent_events() -> String {
     let Ok(contents) = std::fs::read_to_string(path) else {
         return "none".into();
     };
-    let lines: Vec<_> = contents.lines().collect();
-    lines[lines.len().saturating_sub(RECENT_LINES)..].join("\r\n")
+    recent_events_from(&contents)
 }
 
 /// Contains no account name, machine name, capture title, or save path. It is
@@ -500,5 +508,17 @@ mod tests {
             let kind = failure_kind(&error);
             assert!(ALLOWED.contains(&kind), "{kind:?} is not a bounded label");
         }
+    }
+
+    #[test]
+    fn recent_events_scrubs_legacy_paths_when_reading() {
+        let log = concat!(
+            "2026-11-28T10:00:00Z read video metadata for C:\\Users\\Jane Doe\\Videos\\demo.mp4\n",
+            "2026-11-28T10:00:01Z normal line\n"
+        );
+        let output = recent_events_from(log);
+        assert!(!output.contains("Jane Doe"), "leaked username: {output}");
+        assert!(output.contains("<path>"));
+        assert!(output.contains("normal line"));
     }
 }
