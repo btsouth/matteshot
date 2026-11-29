@@ -939,7 +939,15 @@ fn run_resident() -> Result<()> {
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if msg.message == WM_HOTKEY {
-                let result = match msg.wParam.0 as i32 {
+                let id = msg.wParam.0 as i32;
+                let result = match id {
+                    // A Settings chip recording a new shortcut gets the
+                    // press instead of a capture running.
+                    HOTKEY_ID_SCREEN | HOTKEY_ID
+                        if settings::take_recorded_hotkey(id == HOTKEY_ID) =>
+                    {
+                        Ok(())
+                    }
                     HOTKEY_ID_PRTSCN | HOTKEY_ID_SCREEN => shoot_overlay(),
                     HOTKEY_ID => shoot_active(),
                     _ => Ok(()),
