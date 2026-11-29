@@ -8,14 +8,14 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use image::RgbaImage;
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
     CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
-    GetMonitorInfoW, InvalidateRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn,
-    StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, DEFAULT_CHARSET,
-    DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, HDC, HFONT, HMONITOR,
-    MONITORINFO, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    GetDC, GetMonitorInfoW, GetTextExtentPoint32W, InvalidateRect, ReleaseDC, SelectObject,
+    SetBkMode, SetTextColor, SetWindowRgn, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    CLEARTYPE_QUALITY, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
+    FF_DONTCARE, HDC, HFONT, HMONITOR, MONITORINFO, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -236,7 +236,7 @@ struct Cell {
     h: i32,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct Layout {
     cells: Vec<Cell>,
     width: i32,
@@ -248,12 +248,18 @@ struct Layout {
 /// The result never exceeds the work area — a wide capture like the taskbar
 /// used to compute a strip several monitors long and spill off screen. Wide
 /// content stacks into rows instead, where each variant gets the full width.
-fn layout(aspects: &[f32], work_w: i32, work_h: i32, m: &Metrics) -> Layout {
+///
+/// `hint_w` is the measured width of the hint line. The strip is widened to
+/// fit it, with the thumbnails centred, so a narrow stacked strip no longer
+/// cuts off the copy status and the keys at both ends.
+fn layout(aspects: &[f32], work_w: i32, work_h: i32, m: &Metrics, hint_w: i32) -> Layout {
     let n = aspects.len() as i32;
+    let max_w = work_w - m.edge * 2;
+    let hint_fit = (hint_w + m.margin * 2).min(max_w);
     if n == 0 {
         return Layout {
             cells: Vec::new(),
-            width: m.margin * 2,
+            width: (m.margin * 2).max(hint_fit),
             height: m.margin * 2,
         };
     }
@@ -329,14 +335,22 @@ fn layout(aspects: &[f32], work_w: i32, work_h: i32, m: &Metrics) -> Layout {
         cells
     };
 
+    let mut cells = cells;
     let right = cells.iter().map(|c| c.x + c.w).max().unwrap_or(m.margin);
     let bottom = cells.iter().map(|c| c.y + c.h).max().unwrap_or(m.margin);
+    let natural_w = right + m.margin;
+    if hint_fit > natural_w {
+        let shift = (hint_fit - natural_w) / 2;
+        for c in &mut cells {
+            c.x += shift;
+        }
+    }
 
     // Belt and braces: whatever the arithmetic above produced, the window is
     // never allowed off the monitor it was asked to appear on.
     Layout {
         cells,
-        width: (right + m.margin).min(work_w - m.edge * 2).max(120),
+        width: natural_w.max(hint_fit).min(max_w).max(120),
         height: (bottom + m.label_h + m.hint_h + m.edge)
             .min(work_h - m.edge * 2)
             .max(80),
@@ -393,6 +407,32 @@ unsafe fn make_font(height: i32) -> HFONT {
         FF_DONTCARE.0 as u32,
         w!("Segoe UI"),
     )
+}
+
+/// Width in pixels of the longest hint line (any copy status) in `font`.
+unsafe fn widest_hint(font: HFONT, can_share: bool) -> i32 {
+    let hdc = GetDC(None);
+    if hdc.is_invalid() {
+        return 0;
+    }
+    let old = SelectObject(hdc, font.into());
+    let widest = [
+        AutoCopyHint::Pending,
+        AutoCopyHint::Succeeded,
+        AutoCopyHint::Failed,
+    ]
+    .iter()
+    .map(|status| {
+        let text = wide(&picker_hint(*status, can_share));
+        let mut size = SIZE::default();
+        let _ = GetTextExtentPoint32W(hdc, &text, &mut size);
+        size.cx
+    })
+    .max()
+    .unwrap_or(0);
+    SelectObject(hdc, old);
+    ReleaseDC(None, hdc);
+    widest
 }
 
 unsafe fn state_of(hwnd: HWND) -> Option<&'static mut State> {
@@ -718,7 +758,15 @@ pub fn pick(
         .map(|p| p.width() as f32 / p.height().max(1) as f32)
         .collect();
     let metrics = metrics(crate::dpi::scale_for_monitor(monitor));
-    let plan = layout(&aspects, work_w, work_h, &metrics);
+    let (font, font_small) = unsafe {
+        (
+            make_font(-metrics.font_px),
+            make_font(-metrics.font_small_px),
+        )
+    };
+    let can_share = crate::share::available();
+    let hint_w = unsafe { widest_hint(font_small, can_share) };
+    let plan = layout(&aspects, work_w, work_h, &metrics, hint_w);
 
     let mut thumbs = Vec::new();
     for (i, p) in previews.iter().enumerate() {
@@ -747,12 +795,6 @@ pub fn pick(
     let win_y =
         (mi.rcWork.top + work_h - total_h - metrics.bottom_inset).max(mi.rcWork.top + metrics.edge);
 
-    let (font, font_small) = unsafe {
-        (
-            make_font(-metrics.font_px),
-            make_font(-metrics.font_small_px),
-        )
-    };
     let mut state = Box::new(State {
         thumbs,
         hover: (initial.min(previews.len().saturating_sub(1))) as i32,
@@ -765,7 +807,7 @@ pub fn pick(
         metrics,
         suspended: false,
         theme: crate::theme::current(),
-        can_share: crate::share::available(),
+        can_share,
         auto_copy,
         painted_hint: AutoCopyHint::Pending,
     });
@@ -902,7 +944,7 @@ mod tests {
 
     /// Every cell inside the window, and the window inside the work area.
     fn assert_contained(aspects: &[f32], work_w: i32, work_h: i32) {
-        let plan = layout(aspects, work_w, work_h, &metrics(1.0));
+        let plan = layout(aspects, work_w, work_h, &metrics(1.0), 0);
         assert_eq!(plan.cells.len(), aspects.len());
         assert!(
             plan.width <= work_w && plan.height <= work_h,
@@ -929,7 +971,7 @@ mod tests {
         assert_contained(&[20.0; 7], 2560, 1392);
         assert_contained(&[20.0; 7], 1280, 680);
         // Stacked rows, so each variant is wider than the old strip allowed.
-        let plan = layout(&[20.0; 7], 2560, 1392, &metrics(1.0));
+        let plan = layout(&[20.0; 7], 2560, 1392, &metrics(1.0), 0);
         assert!(plan.cells[0].w > 1000, "stacked rows should use the width");
         assert!(plan.cells[1].y > plan.cells[0].y, "variants should stack");
     }
@@ -950,8 +992,42 @@ mod tests {
     }
 
     #[test]
+    fn a_narrow_stacked_strip_widens_to_fit_the_hint() {
+        // A 460x80 region: stacked, with thumbs far narrower than the hint
+        // line, which used to be cut off at both ends.
+        let m = metrics(1.0);
+        let narrow = layout(&[3.97; 7], 1280, 752, &m, 0);
+        let hint_w = 640;
+        assert!(
+            narrow.width < hint_w,
+            "precondition: strip narrower than hint"
+        );
+        let plan = layout(&[3.97; 7], 1280, 752, &m, hint_w);
+        assert_eq!(plan.width, hint_w + m.margin * 2);
+        assert_eq!(plan.height, narrow.height);
+        for (wide, thin) in plan.cells.iter().zip(&narrow.cells) {
+            assert_eq!((wide.w, wide.h, wide.y), (thin.w, thin.h, thin.y));
+            let (left, right) = (wide.x, plan.width - wide.x - wide.w);
+            assert!(
+                (left - right).abs() <= 2,
+                "thumbs stay centred: {left} vs {right}"
+            );
+        }
+        // Never wider than the work area, however long the hint.
+        let capped = layout(&[3.97; 7], 1280, 752, &m, 5000);
+        assert_eq!(capped.width, 1280 - m.edge * 2);
+        for c in &capped.cells {
+            assert!(c.x >= 0 && c.x + c.w <= capped.width);
+        }
+        // A strip already wider than the hint is left alone.
+        let row = layout(&[1.6; 7], 2560, 1392, &m, 0);
+        assert!(row.width > hint_w + m.margin * 2);
+        assert_eq!(layout(&[1.6; 7], 2560, 1392, &m, hint_w), row);
+    }
+
+    #[test]
     fn ordinary_captures_keep_the_horizontal_strip() {
-        let plan = layout(&[1.6; 7], 2560, 1392, &metrics(1.0));
+        let plan = layout(&[1.6; 7], 2560, 1392, &metrics(1.0), 0);
         assert!(plan.cells.iter().all(|c| c.y == plan.cells[0].y), "one row");
         assert_eq!(plan.cells[0].h, 168, "and full-size thumbs");
         assert!(plan.cells[1].x > plan.cells[0].x);
@@ -976,8 +1052,8 @@ mod tests {
 
         // A 5K panel at 200% has the same room in design units as 2560x1440
         // at 100%, so the strip lays out the same way at twice the size.
-        let small = layout(&[1.6; 7], 2560, 1392, &base);
-        let large = layout(&[1.6; 7], 5120, 2784, &double);
+        let small = layout(&[1.6; 7], 2560, 1392, &base, 0);
+        let large = layout(&[1.6; 7], 5120, 2784, &double, 0);
         assert_eq!(small.cells[0].h, 168);
         assert_eq!(large.cells[0].h, 336);
         assert_eq!(large.cells[0].x, small.cells[0].x * 2);
