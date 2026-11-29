@@ -607,7 +607,7 @@ fn remove_history_metadata_in(dir: &Path) -> Result<()> {
 fn format_when(saved_at: i64) -> String {
     match jiff::Timestamp::from_second(saved_at) {
         Ok(ts) => ts
-            .to_zoned(jiff::tz::TimeZone::system())
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
             .strftime("%b %-d, %-I:%M %p")
             .to_string(),
         Err(_) => String::new(),

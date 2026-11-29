@@ -129,7 +129,7 @@ pub fn log(event: &str) {
     let _ = writeln!(
         file,
         "{} {}",
-        jiff::Zoned::now().strftime("%Y-%m-%dT%H:%M:%S%:z"),
+        jiff::ZonedDateTime::now().strftime("%Y-%m-%dT%H:%M:%S%:z"),
         clean_event(event)
     );
 }
