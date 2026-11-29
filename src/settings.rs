@@ -1213,9 +1213,9 @@ unsafe fn paint(hdc: HDC, state: &State) {
                 };
                 draw_chip_button(hdc, *r, &label, state, recording, hot);
                 let note = if recording && state.hotkey_rejected {
-                    Some("That key can't be used")
+                    Some("Not allowed")
                 } else if recording && which == Shortcut::Screen {
-                    Some("Backspace: PrtScn only")
+                    Some("Backspace clears")
                 } else if !recording && crate::shortcut_taken(which == Shortcut::Screen) {
                     Some("In use")
                 } else {

@@ -16,7 +16,7 @@ layout/DPI, theme, and audio mode with the result.
 - [ ] A cross-monitor region has the expected bounds and DPI on both displays.
 - [ ] Esc restores the desktop without saving, copying, or leaving a surface behind. Esc during a drag drops only the drag; a second Esc closes.
 - [ ] Dragging a region shows a pixel loupe that tracks the corner; holding Space moves the whole selection and it stops at the screen edges. Releasing Space resizes again.
-- [ ] A capture shortcut set in Settings (for example Ctrl+Shift+S) opens the overlay like PrtScn; Backspace on the chip goes back to PrtScn only. A combo another app owns shows In use.
+- [ ] A capture shortcut set in Settings (for example Ctrl+Shift+S) opens the overlay like PrtScn; Backspace on the chip goes back to PrtScn only. A combo another app owns shows In use. The notes beside the chip (Backspace clears, Not allowed, In use) fit inside the window.
 - [ ] PrtScn from the picker or either editor returns to capture and replaces only the pending shot.
 - [ ] Alt+PrtScn, Win+PrtScn and Win+Alt+PrtScn do what Windows does with them and do not open the overlay.
 - [ ] Hold Shift, Ctrl, Alt or Win, open the overlay (tray click for the last three), release the key while it is up, then finish or cancel: the modifier is not stuck afterwards (typing a letter types it).
