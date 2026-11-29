@@ -17,9 +17,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VIRTUAL_KEY,
-    VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR,
-    VK_RETURN, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_BACK,
+    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LWIN, VK_MENU, VK_NEXT,
+    VK_PRIOR, VK_RETURN, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
@@ -47,7 +47,6 @@ enum Ctrl {
     OpenDir,
     ChangeVideoDir,
     OpenVideoDir,
-    Scale(u32),
     OutputSize(u32),
     CustomSize,
     Autostart,
@@ -58,6 +57,7 @@ enum Ctrl {
     KeepEditorOpen,
     Audio(&'static str),
     CaptureHotkey,
+    ScreenHotkey,
     CaptureDelay(u32),
     Diagnostics,
     ClearHistoryTitles,
@@ -76,11 +76,11 @@ enum Chrome {
     SavePath,
     VideoFolderHeader,
     VideoPath,
-    RenderQualityHeader,
     ScreenshotSizeHeader,
     AudioLabel,
     FrameRateLabel,
     HotkeyLabel,
+    ScreenHotkeyLabel,
     DelayLabel,
 }
 
@@ -449,6 +449,133 @@ fn reachable_index(index: i32, controls: &[(RECT, Ctrl)]) -> i32 {
     }
 }
 
+/// Which shortcut chip is recording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shortcut {
+    /// Opens the capture overlay, like PrtScn.
+    Screen,
+    /// Captures the active window with no overlay.
+    Window,
+}
+
+/// The Custom size chip while it is open for typing.
+struct CustomEntry {
+    text: String,
+    /// Enter was pressed on a value outside the allowed range.
+    invalid: bool,
+    /// Still showing the value it opened with. The first digit replaces it
+    /// and Backspace clears it, as a selected field would.
+    fresh: bool,
+}
+
+impl CustomEntry {
+    fn open(current: u32) -> Self {
+        CustomEntry {
+            text: custom_entry_initial(current).to_string(),
+            invalid: false,
+            fresh: true,
+        }
+    }
+}
+
+/// What one key does to the open size field.
+#[derive(Debug, PartialEq, Eq)]
+enum EntryStep {
+    Edited,
+    Ignored,
+    Cancel,
+    /// Enter: the value when it is in range, `None` when it is not.
+    Commit(Option<u32>),
+}
+
+/// The value the size field opens with: the current custom size, or the
+/// Email size as a reasonable starting point.
+fn custom_entry_initial(current: u32) -> u32 {
+    let range = crate::output::OUTPUT_CUSTOM_MIN..=crate::output::OUTPUT_CUSTOM_MAX;
+    if range.contains(&current) {
+        current
+    } else {
+        crate::output::OUTPUT_EMAIL
+    }
+}
+
+/// Apply one key to the size field. Digits from either row, Backspace,
+/// Enter and Esc; everything else is ignored so focus keys cannot escape.
+fn custom_entry_key(entry: &mut CustomEntry, vk: u32) -> EntryStep {
+    let is_digit = (0x30..=0x39).contains(&vk) || (0x60..=0x69).contains(&vk);
+    if entry.fresh && (is_digit || vk == VK_BACK.0 as u32) {
+        entry.fresh = false;
+        entry.text.clear();
+        if !is_digit {
+            return EntryStep::Edited;
+        }
+    }
+    let text = &mut entry.text;
+    let digit = match vk {
+        0x30..=0x39 => Some(vk - 0x30),
+        0x60..=0x69 => Some(vk - 0x60),
+        _ => None,
+    };
+    if let Some(digit) = digit {
+        // Five digits already covers the 10,000 px ceiling.
+        if text.len() >= 5 {
+            return EntryStep::Ignored;
+        }
+        text.push(char::from_digit(digit, 10).unwrap_or('0'));
+        return EntryStep::Edited;
+    }
+    if vk == VK_BACK.0 as u32 {
+        return if text.pop().is_some() {
+            EntryStep::Edited
+        } else {
+            EntryStep::Ignored
+        };
+    }
+    if vk == VK_ESCAPE.0 as u32 {
+        return EntryStep::Cancel;
+    }
+    if vk == VK_RETURN.0 as u32 {
+        let range = crate::output::OUTPUT_CUSTOM_MIN..=crate::output::OUTPUT_CUSTOM_MAX;
+        return EntryStep::Commit(text.parse::<u32>().ok().filter(|v| range.contains(v)));
+    }
+    EntryStep::Ignored
+}
+
+fn custom_entry_hint(invalid: bool) -> &'static str {
+    if invalid {
+        "320 to 10000 px, Enter to set"
+    } else {
+        "type a maximum edge, Enter to set"
+    }
+}
+
+/// The screen shortcut chip: the combo, or PrtScn when none is set.
+fn screen_hotkey_label(combo: Option<crate::hotkey::Hotkey>, prtscn_on: bool) -> String {
+    match combo {
+        Some(combo) if prtscn_on => format!("PrtScn, {}", crate::hotkey::label(Some(combo))),
+        Some(combo) => crate::hotkey::label(Some(combo)),
+        None if prtscn_on => "PrtScn".to_owned(),
+        None => crate::hotkey::NONE.to_owned(),
+    }
+}
+
+/// The text to store for a recorded combo, or `None` when it cannot be
+/// bound: no modifier, a key the parser has no name for, or the combo the
+/// other shortcut already uses.
+fn bindable_hotkey(
+    chosen: crate::hotkey::Hotkey,
+    other: Option<crate::hotkey::Hotkey>,
+) -> Option<String> {
+    if chosen.modifiers.0 == 0 || Some(chosen) == other {
+        return None;
+    }
+    let text = crate::hotkey::label(Some(chosen));
+    // Round-trip through the parser so what is stored is something the app
+    // can read back. label() has a "0x.." fallback for keys it has no name
+    // for, and parse() rejects those.
+    crate::hotkey::parse(&text).map(|_| text)
+}
+
 /// Space/Return activate the focused control. Alt+Space is the system menu
 /// (WM_SYSKEYDOWN) and must reach DefWindowProc.
 fn key_activates_focus(vk: u32, alt_down: bool) -> bool {
@@ -528,9 +655,13 @@ struct State {
     font_small: HFONT,
     controls: Vec<(RECT, Ctrl)>,
     chrome: Vec<(RECT, Chrome)>,
-    /// True while the shortcut chip is waiting for a key. Purely a window
-    /// mode: nothing is written until a usable combo arrives.
-    capturing: bool,
+    /// The shortcut chip waiting for a key, if any. Purely a window mode:
+    /// nothing is written until a usable combo arrives.
+    capturing: Option<Shortcut>,
+    /// The last key pressed while capturing could not be bound.
+    hotkey_rejected: bool,
+    /// The Custom size chip while it is being typed into.
+    custom_entry: Option<CustomEntry>,
     hover: i32,
     /// Keyboard focus into `controls`, or -1 until Tab/arrows give one.
     focus: i32,
@@ -607,20 +738,9 @@ fn build_layout(scale: f32, cw: i32) -> LaidOut {
     l.gap(4);
     l.path_row(Chrome::VideoPath, Ctrl::ChangeVideoDir, Ctrl::OpenVideoDir);
 
-    l.gap(16);
-    l.header(Chrome::RenderQualityHeader, 20);
-    l.gap(4);
-    l.chips(
-        &[Ctrl::Scale(1), Ctrl::Scale(2), Ctrl::Scale(3)],
-        54,
-        62,
-        0,
-        30,
-    );
-
     // Finished screenshot size. These cap the completed matte and never
     // upscale a smaller image.
-    l.gap(10);
+    l.gap(16);
     l.header(Chrome::ScreenshotSizeHeader, 22);
     l.gap(2);
     l.chips(
@@ -642,7 +762,11 @@ fn build_layout(scale: f32, cw: i32) -> LaidOut {
     l.checkbox(Ctrl::Autostart);
     l.gap(4);
     l.checkbox(Ctrl::Prtscn);
-    // Sits with the PrtScn toggle: both decide how capture is reached.
+    // Sit with the PrtScn toggle: all three decide how capture is reached.
+    l.gap(4);
+    let screen_top = l.y;
+    l.chips(&[Ctrl::ScreenHotkey], 190, 0, 150, 28);
+    l.chrome_at(screen_top, 28, 145, Chrome::ScreenHotkeyLabel);
     l.gap(4);
     let hotkey_top = l.y;
     l.chips(&[Ctrl::CaptureHotkey], 190, 0, 150, 28);
@@ -882,20 +1006,13 @@ unsafe fn paint(hdc: HDC, state: &State) {
                 "VIDEO FOLDER  (recordings)",
                 0,
             ),
-            Chrome::RenderQualityHeader => draw_text_in(
-                hdc,
-                state.font_small,
-                state.theme.muted,
-                *r,
-                "RENDER QUALITY  (2x recommended for sharing)",
-                0,
-            ),
             Chrome::ScreenshotSizeHeader => {
                 // Resolved here, not at layout time: refresh reloads the
                 // config and repaints without rebuilding the layout.
-                let summary = match state.cfg.output_max_edge {
-                    crate::output::OUTPUT_ORIGINAL => "Original pixels".to_string(),
-                    value => format!("{value} px maximum edge"),
+                let summary = match (&state.custom_entry, state.cfg.output_max_edge) {
+                    (Some(entry), _) => custom_entry_hint(entry.invalid).to_string(),
+                    (None, crate::output::OUTPUT_ORIGINAL) => "Original pixels".to_string(),
+                    (None, value) => format!("{value} px maximum edge"),
                 };
                 draw_text_in(
                     hdc,
@@ -913,6 +1030,9 @@ unsafe fn paint(hdc: HDC, state: &State) {
                 draw_text_in(hdc, state.font, state.theme.text, *r, "Frame rate", 0)
             }
             Chrome::HotkeyLabel => {
+                draw_text_in(hdc, state.font, state.theme.text, *r, "Window shortcut", 0)
+            }
+            Chrome::ScreenHotkeyLabel => {
                 draw_text_in(hdc, state.font, state.theme.text, *r, "Capture shortcut", 0)
             }
             Chrome::DelayLabel => {
@@ -959,14 +1079,6 @@ unsafe fn paint(hdc: HDC, state: &State) {
             Ctrl::OpenDir | Ctrl::OpenVideoDir => {
                 draw_chip_button(hdc, *r, "Open", state, false, hot)
             }
-            Ctrl::Scale(n) => draw_chip_button(
-                hdc,
-                *r,
-                &format!("{n}x"),
-                state,
-                state.cfg.export_scale == *n,
-                hot,
-            ),
             Ctrl::OutputSize(max_edge) => draw_chip_button(
                 hdc,
                 *r,
@@ -982,13 +1094,18 @@ unsafe fn paint(hdc: HDC, state: &State) {
                     crate::output::OUTPUT_COMPACT,
                 ]
                 .contains(&state.cfg.output_max_edge);
-                let custom_label = format!("{}px", state.cfg.output_max_edge);
+                let custom_label = match &state.custom_entry {
+                    // The chip is the field while it is open, caret and all.
+                    Some(entry) => format!("{}\u{2502}", entry.text),
+                    None if custom => format!("{}px", state.cfg.output_max_edge),
+                    None => "Custom".to_string(),
+                };
                 draw_chip_button(
                     hdc,
                     *r,
-                    if custom { &custom_label } else { "Custom" },
+                    &custom_label,
                     state,
-                    custom,
+                    custom || state.custom_entry.is_some(),
                     hot,
                 )
             }
@@ -1078,16 +1195,33 @@ unsafe fn paint(hdc: HDC, state: &State) {
                 state.cfg.record_audio == *mode,
                 hot,
             ),
-            Ctrl::CaptureHotkey => {
+            Ctrl::CaptureHotkey | Ctrl::ScreenHotkey => {
+                let which = if *c == Ctrl::ScreenHotkey {
+                    Shortcut::Screen
+                } else {
+                    Shortcut::Window
+                };
+                let recording = state.capturing == Some(which);
                 // While capturing, the chip is the prompt; there is nowhere
                 // else on this row to put one.
-                let label = if state.capturing {
+                let label = if recording {
                     "Press a key\u{2026}".to_string()
+                } else if which == Shortcut::Screen {
+                    screen_hotkey_label(state.cfg.screen_hotkey(), prtscn::preferred())
                 } else {
                     crate::hotkey::label(state.cfg.capture_hotkey())
                 };
-                draw_chip_button(hdc, *r, &label, state, state.capturing, hot);
-                if !state.capturing && crate::capture_hotkey_taken() {
+                draw_chip_button(hdc, *r, &label, state, recording, hot);
+                let note = if recording && state.hotkey_rejected {
+                    Some("That key can't be used")
+                } else if recording && which == Shortcut::Screen {
+                    Some("Backspace: PrtScn only")
+                } else if !recording && crate::shortcut_taken(which == Shortcut::Screen) {
+                    Some("In use")
+                } else {
+                    None
+                };
+                if let Some(note) = note {
                     draw_text_in(
                         hdc,
                         state.font_small,
@@ -1098,7 +1232,7 @@ unsafe fn paint(hdc: HDC, state: &State) {
                             right: state.width - s(state, 24),
                             bottom: r.bottom,
                         },
-                        "In use",
+                        note,
                         0,
                     );
                 }
@@ -1193,15 +1327,12 @@ unsafe fn activate(hwnd: HWND, state: &mut State, ctrl: Ctrl) {
             }
         }
         Ctrl::OpenVideoDir => crate::output::open_folder(&state.cfg.video_dir()),
-        Ctrl::Scale(n) => {
-            update_config(hwnd, state, |cfg| cfg.export_scale = n);
-        }
         Ctrl::OutputSize(max_edge) => {
             update_config(hwnd, state, |cfg| cfg.output_max_edge = max_edge);
         }
         Ctrl::CustomSize => {
-            if let Ok(Some(max_edge)) = crate::number_prompt::ask(hwnd, state.cfg.output_max_edge) {
-                update_config(hwnd, state, |cfg| cfg.output_max_edge = max_edge);
+            if state.custom_entry.is_none() {
+                state.custom_entry = Some(CustomEntry::open(state.cfg.output_max_edge));
             }
         }
         Ctrl::Autostart => {
@@ -1243,7 +1374,12 @@ unsafe fn activate(hwnd: HWND, state: &mut State, ctrl: Ctrl) {
             }
         }
         Ctrl::CaptureHotkey => {
-            state.capturing = true;
+            state.capturing = Some(Shortcut::Window);
+            state.hotkey_rejected = false;
+        }
+        Ctrl::ScreenHotkey => {
+            state.capturing = Some(Shortcut::Screen);
+            state.hotkey_rejected = false;
         }
         Ctrl::CaptureDelay(seconds) => {
             update_config(hwnd, state, |cfg| cfg.capture_delay_secs = seconds);
@@ -1594,14 +1730,40 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let Some(state) = state_of(hwnd) else {
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             };
-            if !state.capturing {
-                return handle_settings_key(hwnd, state, msg, wparam, lparam);
+            if let Some(entry) = state.custom_entry.as_mut().filter(|_| msg == WM_KEYDOWN) {
+                match custom_entry_key(entry, wparam.0 as u32) {
+                    EntryStep::Edited => entry.invalid = false,
+                    EntryStep::Ignored => {}
+                    EntryStep::Cancel => state.custom_entry = None,
+                    EntryStep::Commit(None) => entry.invalid = true,
+                    EntryStep::Commit(Some(max_edge)) => {
+                        state.custom_entry = None;
+                        update_config(hwnd, state, |cfg| cfg.output_max_edge = max_edge);
+                    }
+                }
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return LRESULT(0);
             }
+            let Some(which) = state.capturing else {
+                return handle_settings_key(hwnd, state, msg, wparam, lparam);
+            };
             {
                 let vk = wparam.0 as u32;
                 let down = |key: VIRTUAL_KEY| (GetKeyState(key.0 as i32) as u16 & 0x8000) != 0;
                 if vk == VK_ESCAPE.0 as u32 {
-                    state.capturing = false;
+                    state.capturing = None;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return LRESULT(0);
+                }
+                // The screen shortcut can go back to PrtScn alone.
+                if which == Shortcut::Screen && (vk == VK_BACK.0 as u32 || vk == VK_DELETE.0 as u32)
+                {
+                    if update_config(hwnd, state, |cfg| {
+                        cfg.screen_hotkey = crate::hotkey::NONE.to_owned()
+                    }) {
+                        state.capturing = None;
+                        crate::rebind_capture_hotkey();
+                    }
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     return LRESULT(0);
                 }
@@ -1626,23 +1788,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if down(VK_LWIN) || down(VK_RWIN) {
                     modifiers |= MOD_WIN;
                 }
-                // A bare key would register system-wide and swallow that key
-                // everywhere. Stay in capture mode rather than accept it.
-                if modifiers.0 == 0 {
-                    return LRESULT(0);
-                }
                 let chosen = crate::hotkey::Hotkey { modifiers, vk };
-                let text = crate::hotkey::label(Some(chosen));
-                // Round-trip through the parser so what is stored is something
-                // the app can read back. label() has a "0x.." fallback for keys
-                // it has no name for, and parse() rejects those, so this
-                // refuses them at capture rather than writing a combo that is
-                // silently ignored at startup.
-                if crate::hotkey::parse(&text).is_none() {
+                let other = match which {
+                    Shortcut::Screen => state.cfg.capture_hotkey(),
+                    Shortcut::Window => state.cfg.screen_hotkey(),
+                };
+                // A bare key would register system-wide and swallow that key
+                // everywhere, and a key with no name could not be read back.
+                // Say so and stay in capture mode rather than accept either,
+                // or one the other shortcut already uses.
+                let Some(text) = bindable_hotkey(chosen, other) else {
+                    state.hotkey_rejected = true;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
                     return LRESULT(0);
-                }
-                if update_config(hwnd, state, |cfg| cfg.capture_hotkey = text) {
-                    state.capturing = false;
+                };
+                let saved = update_config(hwnd, state, |cfg| match which {
+                    Shortcut::Screen => cfg.screen_hotkey = text,
+                    Shortcut::Window => cfg.capture_hotkey = text,
+                });
+                if saved {
+                    state.capturing = None;
+                    state.hotkey_rejected = false;
                     crate::rebind_capture_hotkey();
                 }
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1653,8 +1819,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         // never left silently swallowing keys.
         WM_KILLFOCUS => {
             if let Some(state) = state_of(hwnd) {
-                if state.capturing {
-                    state.capturing = false;
+                if state.capturing.is_some() || state.custom_entry.is_some() {
+                    state.capturing = None;
+                    state.custom_entry = None;
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             }
@@ -1698,9 +1865,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
                 );
                 let i = hit_test_control(&state.controls, x, y, state.scroll_y);
-                if i >= 0 {
+                let clicked = (i >= 0).then(|| state.controls[i as usize].1);
+                // Clicking anywhere else closes the size field unsaved.
+                if clicked != Some(Ctrl::CustomSize) && state.custom_entry.take().is_some() {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                if let Some(ctrl) = clicked {
                     state.focus = i;
-                    let ctrl = state.controls[i as usize].1;
                     activate(hwnd, state, ctrl);
                 }
             }
@@ -1799,7 +1970,9 @@ pub fn open() -> Result<()> {
             font_small,
             controls,
             chrome,
-            capturing: false,
+            capturing: None,
+            hotkey_rejected: false,
+            custom_entry: None,
             hover: -1,
             focus: -1,
             scale,
@@ -1904,6 +2077,149 @@ pub fn is_open() -> bool {
     unsafe {
         let hwnd = HWND(WINDOW.load(Ordering::SeqCst) as *mut _);
         !hwnd.0.is_null() && IsWindow(Some(hwnd)).as_bool()
+    }
+}
+
+#[cfg(test)]
+mod inline_entry_tests {
+    use super::{
+        bindable_hotkey, custom_entry_initial, custom_entry_key, screen_hotkey_label, CustomEntry,
+        EntryStep,
+    };
+    use crate::hotkey::{parse, Hotkey};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_CONTROL};
+
+    const BACK: u32 = 0x08;
+    const ENTER: u32 = 0x0D;
+    const ESC: u32 = 0x1B;
+
+    fn entry(text: &str, fresh: bool) -> CustomEntry {
+        CustomEntry {
+            text: text.to_string(),
+            invalid: false,
+            fresh,
+        }
+    }
+
+    fn typed(keys: &[u32]) -> (String, EntryStep) {
+        let mut field = entry("", false);
+        let mut last = EntryStep::Ignored;
+        for key in keys {
+            last = custom_entry_key(&mut field, *key);
+        }
+        (field.text, last)
+    }
+
+    #[test]
+    fn digits_from_both_rows_build_the_value_and_enter_commits_it() {
+        // 1, 2 on the top row, 0 and 0 on the number pad.
+        let (text, step) = typed(&[0x31, 0x32, 0x60, 0x60, ENTER]);
+        assert_eq!(text, "1200");
+        assert_eq!(step, EntryStep::Commit(Some(1200)));
+    }
+
+    #[test]
+    fn out_of_range_values_do_not_commit() {
+        assert_eq!(typed(&[0x33, 0x31, 0x39, ENTER]).1, EntryStep::Commit(None));
+        assert_eq!(
+            typed(&[0x31, 0x30, 0x30, 0x30, 0x31, ENTER]).1,
+            EntryStep::Commit(None)
+        );
+        assert_eq!(typed(&[ENTER]).1, EntryStep::Commit(None));
+        // The range ends are allowed.
+        assert_eq!(
+            typed(&[0x33, 0x32, 0x30, ENTER]).1,
+            EntryStep::Commit(Some(320))
+        );
+        assert_eq!(
+            typed(&[0x31, 0x30, 0x30, 0x30, 0x30, ENTER]).1,
+            EntryStep::Commit(Some(10_000))
+        );
+    }
+
+    #[test]
+    fn backspace_edits_escape_cancels_and_other_keys_are_ignored() {
+        let mut field = entry("640", false);
+        assert_eq!(custom_entry_key(&mut field, BACK), EntryStep::Edited);
+        assert_eq!(field.text, "64");
+        assert_eq!(custom_entry_key(&mut field, 0x41), EntryStep::Ignored);
+        assert_eq!(custom_entry_key(&mut field, 0x09), EntryStep::Ignored);
+        assert_eq!(field.text, "64");
+        assert_eq!(custom_entry_key(&mut field, ESC), EntryStep::Cancel);
+        let mut empty = entry("", false);
+        assert_eq!(custom_entry_key(&mut empty, BACK), EntryStep::Ignored);
+    }
+
+    #[test]
+    fn the_opening_value_is_replaced_by_typing_and_kept_by_enter() {
+        // Typing over it, as over a selected field.
+        let mut field = CustomEntry::open(1600);
+        assert_eq!(field.text, "1600");
+        assert_eq!(custom_entry_key(&mut field, 0x38), EntryStep::Edited);
+        assert_eq!(custom_entry_key(&mut field, 0x30), EntryStep::Edited);
+        assert_eq!(custom_entry_key(&mut field, 0x30), EntryStep::Edited);
+        assert_eq!(
+            custom_entry_key(&mut field, ENTER),
+            EntryStep::Commit(Some(800))
+        );
+        // Backspace first clears it.
+        let mut field = CustomEntry::open(1600);
+        assert_eq!(custom_entry_key(&mut field, BACK), EntryStep::Edited);
+        assert_eq!(field.text, "");
+        // Enter straight away keeps it.
+        let mut field = CustomEntry::open(1600);
+        assert_eq!(
+            custom_entry_key(&mut field, ENTER),
+            EntryStep::Commit(Some(1600))
+        );
+        // A key that is not an edit does not use up the replace.
+        let mut field = CustomEntry::open(1600);
+        assert_eq!(custom_entry_key(&mut field, 0x41), EntryStep::Ignored);
+        assert_eq!(field.text, "1600");
+    }
+
+    #[test]
+    fn the_field_stops_at_five_digits() {
+        let (text, step) = typed(&[0x31; 7]);
+        assert_eq!(text, "11111");
+        assert_eq!(step, EntryStep::Ignored);
+    }
+
+    #[test]
+    fn the_field_opens_on_the_custom_size_or_the_email_size() {
+        assert_eq!(custom_entry_initial(1234), 1234);
+        assert_eq!(custom_entry_initial(0), crate::output::OUTPUT_EMAIL);
+        assert_eq!(custom_entry_initial(20_000), crate::output::OUTPUT_EMAIL);
+    }
+
+    #[test]
+    fn the_screen_shortcut_reads_prtscn_until_a_combo_is_set() {
+        assert_eq!(screen_hotkey_label(None, true), "PrtScn");
+        assert_eq!(screen_hotkey_label(None, false), "None");
+        let combo = parse("Ctrl+Shift+S");
+        assert_eq!(screen_hotkey_label(combo, false), "Ctrl+Shift+S");
+        assert_eq!(screen_hotkey_label(combo, true), "PrtScn, Ctrl+Shift+S");
+    }
+
+    #[test]
+    fn a_recorded_combo_must_have_a_modifier_a_name_and_be_free() {
+        let combo = Hotkey {
+            modifiers: MOD_CONTROL,
+            vk: 'Q' as u32,
+        };
+        assert_eq!(bindable_hotkey(combo, None).as_deref(), Some("Ctrl+Q"));
+        assert_eq!(bindable_hotkey(combo, Some(combo)), None);
+        let bare = Hotkey {
+            modifiers: HOT_KEY_MODIFIERS(0),
+            vk: 'Q' as u32,
+        };
+        assert_eq!(bindable_hotkey(bare, None), None);
+        // A key label() can only print as hex cannot be read back.
+        let unnamed = Hotkey {
+            modifiers: MOD_CONTROL,
+            vk: 0xBA,
+        };
+        assert_eq!(bindable_hotkey(unnamed, None), None);
     }
 }
 

@@ -302,8 +302,7 @@ pub fn report() -> String {
          Video folder: {}\r\n\
          Recording audio: {}\r\n\
          Recording frame rate: {}\r\n\
-         Recording GIF: {}\r\n\
-         Export scale: {}x\r\n\r\n\
+         Recording GIF: {}\r\n\r\n\
          Recent lifecycle events:\r\n{}",
         env!("CARGO_PKG_VERSION"),
         windows_version(),
@@ -317,7 +316,6 @@ pub fn report() -> String {
         config.record_audio,
         recording_frame_rate(&config),
         config.record_gif,
-        config.export_scale,
         recent_events()
     )
 }

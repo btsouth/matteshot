@@ -418,12 +418,8 @@ mod tests {
     /// (`lpszClassName: w!("...")`) and through a class constant
     /// (`lpszClassName: CLASS` with `const CLASS: PCWSTR = w!("...")`).
     ///
-    /// Two exclusions, both deliberate:
-    /// - the tray, which is always present, so listing it would make
-    ///   auto-update wait forever;
-    /// - the output-size prompt, a modal owned by Settings. It cannot exist
-    ///   without Settings open, Settings is listed, and closing Settings
-    ///   takes the prompt with it.
+    /// One deliberate exclusion: the tray, which is always present, so
+    /// listing it would make auto-update wait forever.
     #[test]
     fn every_registered_surface_except_the_tray_is_in_surface_classes() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -466,11 +462,10 @@ mod tests {
             }
         }
         assert!(
-            registered.contains("MatteshotOutputSizePrompt"),
-            "the scan must see class-constant registrations"
+            registered.contains("matteshot_settings"),
+            "the scan must see the registrations"
         );
         registered.remove("matteshot_tray");
-        registered.remove("MatteshotOutputSizePrompt");
         let listed: std::collections::BTreeSet<_> = SURFACE_CLASSES
             .iter()
             .map(|class| (*class).to_owned())

@@ -16,7 +16,7 @@ The app normally runs as a single resident tray process. The same binary also an
 - `capture.rs`: WGC single-frame grabs (window/monitor). Thread-local cached D3D device → ~20ms warm captures; prefers the second frame within 80ms (first can be stale). `device_pair()` for worker threads.
 - `overlay.rs`: multi-monitor freeze-frame selector: combined virtual-screen image, dim/bright DIB layers, z-order hit-testing on `DWMWA_EXTENDED_FRAME_BOUNDS`, toolbar with record/scroll/delay arming.
 - `style.rs` / `compose.rs`: hue-histogram matte families; pure-Rust compositing (gradient, blurred shadow, SDF corner mask, proportional padding, aspect extension). Export short-circuits the None matte and skips upscales ≥1600px.
-- `picker.rs`: contact strip; `tweak.rs`; the tabbed screenshot editor; `annotate.rs`; shape model + capsule-band AA rasterizer + GDI text with halo; `number_prompt.rs`; the custom output-size prompt.
+- `picker.rs`: contact strip; `tweak.rs`; the tabbed screenshot editor; `annotate.rs`; shape model + capsule-band AA rasterizer + GDI text with halo.
 - `record.rs`: MF sink writer (H.264+AAC), WGC frame loop, audio-cursor muxing with silence fill; `audio.rs`; WASAPI loopback/mic + stateful linear resampler; `recui.rs`; stop pill; `recdone.rs`; matte-aware video editor; `video_edit.rs`; normalized time-ranged annotation model shared by preview and export; `video_speed.rs`; speed sections; `trim.rs`; source reader (`ENABLE_ADVANCED_VIDEO_PROCESSING`, streams resolved via `GetNativeMediaType`, never assume stream 0) → frame-accurate edit export; PCM packets are clipped to the selected `[start, end)` so ordinary trims share the speed-section boundary math.
 - `scroll.rs`: scrolling capture (see the README).
 - `ocr.rs`: Windows.Media.Ocr, whole-capture text plus per-word boxes mapped back out of the engine's input downscale.
@@ -31,7 +31,8 @@ The app normally runs as a single resident tray process. The same binary also an
 - `share.rs` / `share/upload.rs`: the optional Share action. The upload half only exists with `--features share`; see [self-hosting-share.md](self-hosting-share.md).
 - `diagnostics.rs`: the bounded local log at `%LOCALAPPDATA%\Matteshot\matteshot.log` and the privacy-safe support report.
 - `window.rs`: finding capture targets, and the list of surface window classes that idle and `--quit` watch; `completion.rs`; the token mailbox for worker results; `autostart_toggle.rs`; the Settings policy for the Startup shortcut.
-- `icon.rs`: draws the app icon with the product's own compose pipeline (`matteshot --icon assets`); `spike.rs`; an experimental DPI supersampling probe behind `--spike-dpi`, not used by the app.
+- `icon.rs`: draws the app icon with the product's own compose pipeline (`matteshot --icon assets`).
+- `probes.rs`: every command-line flag except the user-facing PrtScn and `--quit` ones: the CI probes `scripts/run-probes.ps1` runs against the signed binary, benchmarks, and the icon and asset generators.
 
 ## Update trust chain
 

@@ -10,18 +10,17 @@ use image::RgbaImage;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse,
-    EndPaint, FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, RoundRect, SelectObject,
-    SetBkMode, SetTextColor, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DT_CENTER, DT_END_ELLIPSIS,
-    DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, HDC, HFONT, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, RoundRect, SelectObject, SetBkMode,
+    SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HDC, HFONT,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN,
-    VK_RIGHT, VK_SPACE,
+    VK_RIGHT, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, LoadCursorW,
@@ -33,6 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW, WS_MAXIMIZEBOX,
     WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
+
+use crate::editing::{make_font, tool_after_pick};
 
 const WM_EXPORT_PROGRESS: u32 = WM_APP + 20;
 const WM_UNICHAR_MESSAGE: u32 = 0x0109;
@@ -426,7 +427,7 @@ struct State {
     speed_ranges: Vec<crate::video_speed::SpeedRange>,
     selected_speed: Option<usize>,
     speed_armed: bool,
-    undo: Vec<EditSnapshot>,
+    undo: crate::editing::History<EditSnapshot>,
     selected: Option<usize>,
     tools_open: bool,
     tool: Option<Tool>,
@@ -527,25 +528,6 @@ fn available_export_path(candidate: PathBuf) -> PathBuf {
         }
     }
     candidate
-}
-
-unsafe fn make_font(h: i32, weight: i32) -> HFONT {
-    CreateFontW(
-        h,
-        0,
-        0,
-        0,
-        weight,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET,
-        windows::Win32::Graphics::Gdi::FONT_OUTPUT_PRECISION(0),
-        windows::Win32::Graphics::Gdi::FONT_CLIP_PRECISION(0),
-        CLEARTYPE_QUALITY,
-        FF_DONTCARE.0 as u32,
-        w!("Segoe UI"),
-    )
 }
 
 unsafe fn state_of(hwnd: HWND) -> Option<&'static mut State> {
@@ -1466,25 +1448,41 @@ fn has_edits(state: &State) -> bool {
         || state.crop != crate::video_edit::Crop::FULL
 }
 
-fn push_undo(state: &mut State) {
-    state.undo.push(EditSnapshot {
+fn edit_snapshot(state: &State) -> EditSnapshot {
+    EditSnapshot {
         annotations: state.annotations.clone(),
         speed_ranges: state.speed_ranges.clone(),
         crop: state.crop,
-    });
-    if state.undo.len() > 40 {
-        state.undo.remove(0);
     }
 }
 
+fn push_undo(state: &mut State) {
+    let before = edit_snapshot(state);
+    state.undo.push(before);
+}
+
 fn undo(state: &mut State) {
+    step_history(state, false);
+}
+
+fn redo(state: &mut State) {
+    step_history(state, true);
+}
+
+fn step_history(state: &mut State, forward: bool) {
     // A live drag holds an index into `annotations`. Swapping the vector out
     // underneath it would leave the rest of the drag moving whichever
     // annotation happened to land at that index.
     if state.dragging.is_some() || state.crop_drag.is_some() {
         return;
     }
-    if let Some(previous) = state.undo.pop() {
+    let current = edit_snapshot(state);
+    let step = if forward {
+        state.undo.redo(current)
+    } else {
+        state.undo.undo(current)
+    };
+    if let Some(previous) = step {
         state.annotations = previous.annotations;
         state.speed_ranges = previous.speed_ranges;
         let crop_changed = state.crop != previous.crop;
@@ -1779,13 +1777,6 @@ fn next_counter_number(annotations: &[crate::video_edit::Item]) -> u32 {
         .max()
         .unwrap_or(0)
         .saturating_add(1)
-}
-
-/// Picking a tool arms it until it is put away: picking the armed one again
-/// disarms, picking another switches. Nothing else clears it except Esc, so a
-/// run of boxes or arrows takes one trip to the drawer.
-fn tool_after_pick(current: Option<Tool>, picked: Tool) -> Option<Tool> {
-    (current != Some(picked)).then_some(picked)
 }
 
 fn select_annotation_tool(state: &mut State, tool: Tool) {
@@ -3995,7 +3986,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             state.dragging = Some(Drag::SpeedNew { index, anchor });
                             windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
                         } else {
-                            state.undo.pop();
+                            state.undo.discard();
                             state.status =
                                 Some("there is no room for another speed section here".into());
                         }
@@ -4556,7 +4547,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         // reach the editor's undo restored a crop the armed
                         // preview cannot show, and putting the tool away then
                         // re-applied the pending one over the top of it.
-                        key if key == 0x5A
+                        key if crate::editing::is_history_key(key)
                             && windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
                                 VK_CONTROL.0 as i32,
                             ) < 0 =>
@@ -4614,9 +4605,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         delete_selected(state);
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
-                    0x5A if GetKeyState(VK_CONTROL.0 as i32) < 0 => {
+                    // Ctrl+Z undoes; Ctrl+Y and Ctrl+Shift+Z redo.
+                    key if crate::editing::is_history_key(key)
+                        && GetKeyState(VK_CONTROL.0 as i32) < 0 =>
+                    {
                         stop_playback(state);
-                        undo(state);
+                        if crate::editing::is_redo_key(key, GetKeyState(VK_SHIFT.0 as i32) < 0) {
+                            redo(state);
+                        } else {
+                            undo(state);
+                        }
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                     0x41 if state.text_entry.is_none() => {
@@ -5007,7 +5005,7 @@ pub fn show(
         speed_ranges: Vec::new(),
         selected_speed: None,
         speed_armed: false,
-        undo: Vec::new(),
+        undo: Default::default(),
         selected: None,
         tools_open: false,
         tool: None,

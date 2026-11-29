@@ -1,6 +1,6 @@
 //! Native contact-strip picker: a borderless topmost window showing the
 //! styled variants. Click / 1-7 / arrows+Enter chooses, T opens the tweak
-//! editor, Esc cancels. Plain Win32 + GDI, double-buffered.
+//! editor, Esc keeps the auto-copy and Del throws the capture away. Plain Win32 + GDI, double-buffered.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SNAPSHOT,
+    VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SNAPSHOT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
@@ -87,8 +87,8 @@ const AUTO_COPY_TIMER_MS: u32 = 50;
 
 /// Checkmark the strip may paint only after auto-copy has landed (SBS-905).
 const COPIED_MARK: &str = "\u{2713} copied";
-const HINT_ACTIONS: &str = "1\u{2013}7 or click to switch   \u{00b7}   T tweak   \u{00b7}   S share   \u{00b7}   C copy text   \u{00b7}   P pin   \u{00b7}   PrtScn snip again   \u{00b7}   Esc";
-const HINT_ACTIONS_WITHOUT_SHARE: &str = "1\u{2013}7 or click to switch   \u{00b7}   T tweak   \u{00b7}   C copy text   \u{00b7}   P pin   \u{00b7}   PrtScn snip again   \u{00b7}   Esc";
+const HINT_ACTIONS: &str = "1\u{2013}7 or click to switch   \u{00b7}   T tweak   \u{00b7}   S share   \u{00b7}   C copy text   \u{00b7}   P pin   \u{00b7}   PrtScn snip again   \u{00b7}   Esc keep   \u{00b7}   Del discard";
+const HINT_ACTIONS_WITHOUT_SHARE: &str = "1\u{2013}7 or click to switch   \u{00b7}   T tweak   \u{00b7}   C copy text   \u{00b7}   P pin   \u{00b7}   PrtScn snip again   \u{00b7}   Esc keep   \u{00b7}   Del discard";
 
 /// Outcome of the background auto-copy that starts when the picker opens.
 ///
@@ -161,6 +161,7 @@ enum KeyAction {
     Pin,
     CopyText,
     Cancel,
+    Discard,
     Hover(i32),
 }
 
@@ -168,16 +169,18 @@ fn key_action(vk: u16, hover: i32, count: usize, can_share: bool) -> Option<KeyA
     let selected = (count > 0).then(|| (hover.max(0) as usize).min(count - 1));
     match vk {
         v if v == VK_ESCAPE.0 => Some(KeyAction::Cancel),
+        v if v == VK_DELETE.0 || v == VK_BACK.0 => Some(KeyAction::Discard),
         v if v == VK_RETURN.0 => selected.map(KeyAction::Choose),
         0x54 => selected.map(KeyAction::Tweak), // T
         // S is Share only when this build can actually upload.
         0x53 if can_share => selected.map(KeyAction::Share),
         0x50 => Some(KeyAction::Pin),      // P
         0x43 => Some(KeyAction::CopyText), // C
-        v if v == VK_LEFT.0 && count > 0 => Some(KeyAction::Hover(
+        // Up and Down too: wide captures stack the variants vertically.
+        v if (v == VK_LEFT.0 || v == VK_UP.0) && count > 0 => Some(KeyAction::Hover(
             (hover.max(0) - 1).rem_euclid(count as i32),
         )),
-        v if v == VK_RIGHT.0 && count > 0 => {
+        v if (v == VK_RIGHT.0 || v == VK_DOWN.0) && count > 0 => {
             Some(KeyAction::Hover((hover + 1).rem_euclid(count as i32)))
         }
         v if (0x31..=0x39).contains(&v) => {
@@ -195,7 +198,10 @@ fn should_cancel_on_deactivate(action_chosen: bool, suspended: bool, visible_for
 pub enum PickAction {
     /// Copy + save this variant.
     Choose(usize),
+    /// Esc or a click away: the auto-copy stands.
     Cancel,
+    /// Del: throw the capture away, auto-copy included.
+    Discard,
     /// Open the tweak panel on this variant.
     Tweak(usize),
     /// Export this variant, upload it, and copy the link — same destination
@@ -631,6 +637,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let vk = wparam.0 as u16;
                 match key_action(vk, state.hover, state.thumbs.len(), state.can_share) {
                     Some(KeyAction::Cancel) => finish(hwnd, state, PickAction::Cancel),
+                    Some(KeyAction::Discard) => finish(hwnd, state, PickAction::Discard),
                     Some(KeyAction::Choose(index)) => {
                         finish(hwnd, state, PickAction::Choose(index))
                     }
@@ -829,7 +836,9 @@ mod tests {
         key_action, layout, metrics, picker_hint, should_cancel_on_deactivate, AutoCopyHint,
         AutoCopyHintSlot, KeyAction, COPIED_MARK,
     };
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    };
 
     #[test]
     fn picker_shortcuts_choose_the_visible_variant() {
@@ -842,6 +851,14 @@ mod tests {
         assert_eq!(key_action(0x50, 3, 7, true), Some(KeyAction::Pin));
         assert_eq!(key_action(0x43, 3, 7, true), Some(KeyAction::CopyText));
         assert_eq!(key_action(VK_ESCAPE.0, 3, 7, true), Some(KeyAction::Cancel));
+        assert_eq!(
+            key_action(VK_DELETE.0, 3, 7, true),
+            Some(KeyAction::Discard)
+        );
+        assert_eq!(key_action(VK_BACK.0, 3, 7, true), Some(KeyAction::Discard));
+        // Up and Down walk a stacked strip the same way Left and Right do.
+        assert_eq!(key_action(VK_UP.0, 3, 7, true), Some(KeyAction::Hover(2)));
+        assert_eq!(key_action(VK_DOWN.0, 3, 7, true), Some(KeyAction::Hover(4)));
     }
 
     /// Share is offered only when an upload can actually happen.

@@ -235,6 +235,7 @@ fn annotation(item: &Item, frame: Frame) -> crate::annotate::Annotation {
         Shape::Blur { a, b } => crate::annotate::Shape::Blur {
             a: point(*a, frame),
             b: point(*b, frame),
+            solid: false,
         },
         Shape::Text { pos, text } => crate::annotate::Shape::Text {
             pos: point(*pos, frame),

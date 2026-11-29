@@ -13,9 +13,13 @@ pub struct Config {
     pub save_dir: Option<PathBuf>,
     /// Index of the last style the user chose; the picker preselects it.
     pub last_style: usize,
-    /// Export supersampling factor (1-4). Content is Lanczos-upscaled; the
-    /// frame (gradient, corners, shadow) renders natively at this scale.
-    pub export_scale: u32,
+    /// Padding the user last copied with, as a fraction of the content's
+    /// mean dimension. The picker and auto-copy frame with it too.
+    #[serde(default = "default_pad_factor")]
+    pub last_pad_factor: f32,
+    /// Index into the editor's aspect presets ("Auto" is 0), remembered the
+    /// same way.
+    pub last_aspect: usize,
     /// Maximum pixel length of the finished screenshot's longest edge.
     /// Zero preserves the original output dimensions.
     pub output_max_edge: u32,
@@ -34,7 +38,8 @@ pub struct Config {
     pub video_dir: Option<PathBuf>,
     /// Install updates in the background instead of only announcing them.
     pub auto_update: bool,
-    // Builds up to 0.20.0 also wrote `telemetry` and `telemetry_id`. Usage
+    // Builds up to 0.21 also wrote `export_scale` (the Render quality
+    // upscaler), and up to 0.20.0 `telemetry` and `telemetry_id`. Usage
     // telemetry is gone, and serde skips keys it does not know, so those
     // configs load with every other setting intact and the two keys drop out
     // the next time the file is saved.
@@ -51,6 +56,11 @@ pub struct Config {
     /// menu or tooltip can be opened first. See `crate::delay`.
     #[serde(default = "default_capture_delay")]
     pub capture_delay_secs: u32,
+    /// Extra shortcut that opens the capture overlay, as PrtScn does, for
+    /// keyboards without a usable PrtScn. "None" (the default) leaves PrtScn
+    /// as the only key.
+    #[serde(default = "default_screen_hotkey")]
+    pub screen_hotkey: String,
     /// Self-hosted share server, as `https://host[:port]`. Only read by
     /// builds made with `--features share`; see docs/self-hosting-share.md.
     /// Absent by default, and never written unless someone sets it.
@@ -65,6 +75,14 @@ fn default_capture_delay() -> u32 {
     crate::delay::DEFAULT_SECONDS
 }
 
+fn default_pad_factor() -> f32 {
+    crate::compose::DEFAULT_PAD_FACTOR
+}
+
+fn default_screen_hotkey() -> String {
+    crate::hotkey::NONE.to_owned()
+}
+
 fn default_capture_hotkey() -> String {
     crate::hotkey::DEFAULT.to_owned()
 }
@@ -74,7 +92,8 @@ impl Default for Config {
         Config {
             save_dir: None,
             last_style: 0,
-            export_scale: 1,
+            last_pad_factor: default_pad_factor(),
+            last_aspect: 0,
             output_max_edge: 0,
             onboarded: false,
             capture_prtscn: true,
@@ -86,6 +105,7 @@ impl Default for Config {
             keep_editor_open: true,
             capture_hotkey: default_capture_hotkey(),
             capture_delay_secs: default_capture_delay(),
+            screen_hotkey: default_screen_hotkey(),
             share_server: None,
             share_token: None,
         }
@@ -111,6 +131,36 @@ impl Config {
         }
         crate::hotkey::parse(text).or_else(|| crate::hotkey::parse(crate::hotkey::DEFAULT))
     }
+
+    /// Remembered padding and aspect, kept inside what the editor offers so
+    /// a hand-edited or stale file cannot frame a capture absurdly.
+    pub fn framing(&self) -> (f32, usize) {
+        let pad = if self.last_pad_factor.is_finite() {
+            self.last_pad_factor.clamp(
+                crate::compose::PAD_SLIDER_MIN,
+                crate::compose::PAD_SLIDER_MAX,
+            )
+        } else {
+            crate::compose::DEFAULT_PAD_FACTOR
+        };
+        let aspect = if self.last_aspect < crate::tweak::ASPECTS.len() {
+            self.last_aspect
+        } else {
+            0
+        };
+        (pad, aspect)
+    }
+
+    /// The remembered aspect as a ratio, `None` for Auto.
+    pub fn framing_aspect(&self) -> Option<f32> {
+        crate::tweak::ASPECTS[self.framing().1].1
+    }
+
+    /// The extra overlay shortcut, or `None` when only PrtScn opens it.
+    /// Nothing is bound by default, so unreadable text binds nothing.
+    pub fn screen_hotkey(&self) -> Option<crate::hotkey::Hotkey> {
+        crate::hotkey::parse(&self.screen_hotkey)
+    }
 }
 
 fn config_path() -> Option<PathBuf> {
@@ -123,7 +173,7 @@ const CONFIG_MUTEX: &str = "Local\\Matteshot.Config.State";
 /// file that will not parse is neither that nor last-known-good.
 enum DiskConfig {
     Missing,
-    Present(Config),
+    Present(Box<Config>),
 }
 
 fn read_from(path: &Path) -> anyhow::Result<DiskConfig> {
@@ -137,13 +187,13 @@ fn read_from(path: &Path) -> anyhow::Result<DiskConfig> {
     // write a byte-order mark. serde_json rejects one, and an unreadable
     // config fails closed with PrtScn off, so a BOM must not count as damage.
     let body = body.strip_prefix('\u{feff}').unwrap_or(&body);
-    Ok(DiskConfig::Present(serde_json::from_str(body)?))
+    Ok(DiskConfig::Present(Box::new(serde_json::from_str(body)?)))
 }
 
 fn load_from(path: &Path) -> anyhow::Result<Config> {
     match read_from(path) {
         Ok(DiskConfig::Missing) => Ok(Config::default()),
-        Ok(DiskConfig::Present(config)) => Ok(config),
+        Ok(DiskConfig::Present(config)) => Ok(*config),
         Err(error) => Err(error),
     }
 }
@@ -190,8 +240,8 @@ fn resolve_load(last_good: &mut Option<Config>, from_disk: anyhow::Result<DiskCo
             Config::default()
         }
         Ok(DiskConfig::Present(config)) => {
-            *last_good = Some(config.clone());
-            config
+            *last_good = Some((*config).clone());
+            *config
         }
         Err(_) => last_good.clone().unwrap_or_else(fail_closed),
     }
@@ -275,7 +325,7 @@ impl Config {
             }
             Ok(DiskConfig::Present(config)) => {
                 remember(&config);
-                Ok(config)
+                Ok(*config)
             }
             Err(error) => Err(error),
         }
@@ -317,6 +367,32 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn remembered_framing_is_kept_inside_the_editor_range() {
+        let mut cfg = super::Config::default();
+        assert_eq!(cfg.framing(), (crate::compose::DEFAULT_PAD_FACTOR, 0));
+        assert_eq!(cfg.framing_aspect(), None);
+        cfg.last_pad_factor = 0.12;
+        cfg.last_aspect = 4;
+        assert_eq!(cfg.framing(), (0.12, 4));
+        assert_eq!(cfg.framing_aspect(), Some(16.0 / 9.0));
+        cfg.last_pad_factor = 9.0;
+        cfg.last_aspect = 99;
+        assert_eq!(cfg.framing(), (crate::compose::PAD_SLIDER_MAX, 0));
+        cfg.last_pad_factor = f32::NAN;
+        assert_eq!(cfg.framing().0, crate::compose::DEFAULT_PAD_FACTOR);
+        cfg.last_pad_factor = -1.0;
+        assert_eq!(cfg.framing().0, crate::compose::PAD_SLIDER_MIN);
+    }
+
+    #[test]
+    fn a_config_from_before_framing_was_remembered_loads_the_defaults() {
+        let cfg: super::Config = serde_json::from_str(r#"{"last_style": 2}"#).unwrap();
+        assert_eq!(cfg.last_style, 2);
+        assert_eq!(cfg.framing(), (crate::compose::DEFAULT_PAD_FACTOR, 0));
+        assert_eq!(cfg.screen_hotkey(), None);
+    }
+
     use super::*;
 
     fn temporary_path(name: &str) -> PathBuf {

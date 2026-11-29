@@ -1,7 +1,8 @@
 //! Freeze-frame capture overlay: a fullscreen frozen snapshot of the monitor,
 //! dimmed; hovering highlights whole windows (z-order hit test on DWM frame
-//! bounds), dragging selects a region with a live size readout. Click picks
-//! a window, drag picks a region, Esc cancels.
+//! bounds), dragging selects a region with a live size readout and a pixel
+//! loupe. Hold Space mid-drag to move the selection. Click picks a window,
+//! drag picks a region, Esc drops a drag and otherwise cancels.
 
 use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
 
@@ -22,6 +23,7 @@ use windows::Win32::Graphics::Gdi::{
     DT_VCENTER, FF_DONTCARE, HBITMAP, HDC, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, OPAQUE,
     PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
+use windows::Win32::Graphics::Gdi::{SetStretchBltMode, StretchBlt, COLORONCOLOR};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, SetFocus, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -73,6 +75,8 @@ struct ToolbarMetrics {
     readout_offset: i32,
     readout_w: i32,
     readout_h: i32,
+    /// Screen pixels per captured pixel in the loupe.
+    loupe_cell: i32,
 }
 
 fn toolbar_metrics(scale: f32) -> ToolbarMetrics {
@@ -95,6 +99,7 @@ fn toolbar_metrics(scale: f32) -> ToolbarMetrics {
         readout_offset: sc(14),
         readout_w: sc(90),
         readout_h: sc(24),
+        loupe_cell: sc(8),
     }
 }
 
@@ -111,11 +116,105 @@ static OVERLAY_SWALLOWED: [AtomicU64; 4] = [
     AtomicU64::new(0),
 ];
 
+const SPACE_BIT: u32 = 7;
+
+/// Whether Space is held, as the keyboard guard saw it.
+fn space_held() -> bool {
+    OVERLAY_KEYS_DOWN.load(Ordering::SeqCst) & (1 << SPACE_BIT) != 0
+}
+
+/// Captured pixels across the loupe. Odd, so one sits under the cursor.
+const LOUPE_CELLS: i32 = 15;
+
+/// One mouse move of a region drag. Normally the far corner follows the
+/// cursor. With Space held the whole selection moves instead, kept inside
+/// `bounds` (the overlay's size) so it cannot be pushed off the screen.
+fn drag_step(
+    start: POINT,
+    to: POINT,
+    pt: POINT,
+    moving: bool,
+    bounds: (i32, i32),
+) -> (POINT, POINT) {
+    if !moving {
+        return (start, pt);
+    }
+    let (min_x, max_x) = (start.x.min(to.x), start.x.max(to.x));
+    let (min_y, max_y) = (start.y.min(to.y), start.y.max(to.y));
+    let dx = (pt.x - to.x).clamp(-min_x, (bounds.0 - max_x).max(-min_x));
+    let dy = (pt.y - to.y).clamp(-min_y, (bounds.1 - max_y).max(-min_y));
+    let shift = |p: POINT| POINT {
+        x: p.x + dx,
+        y: p.y + dy,
+    };
+    (shift(start), shift(to))
+}
+
+/// Where the loupe goes: past the size readout below and right of the
+/// cursor, flipped to the other side near the right or bottom edge.
+fn loupe_origin(at: POINT, size: i32, offset: i32, below: i32, bounds: (i32, i32)) -> POINT {
+    let x = if at.x + offset + size <= bounds.0 {
+        at.x + offset
+    } else {
+        at.x - offset - size
+    };
+    let y = if at.y + offset + below + size <= bounds.1 {
+        at.y + offset + below
+    } else {
+        at.y - offset - size
+    };
+    POINT {
+        x: x.clamp(0, (bounds.0 - size).max(0)),
+        y: y.clamp(0, (bounds.1 - size).max(0)),
+    }
+}
+
+/// The magnified frozen pixels around `at`, so a region edge can be put on
+/// the exact pixel. Nearest-neighbour, with the centre pixel outlined.
+unsafe fn draw_loupe(hdc: HDC, state: &State, at: POINT) {
+    let m = state.metrics;
+    let size = LOUPE_CELLS * m.loupe_cell;
+    let origin = loupe_origin(
+        at,
+        size,
+        m.readout_offset,
+        m.readout_h + m.readout_offset / 2,
+        (state.width, state.height),
+    );
+    SetStretchBltMode(hdc, COLORONCOLOR);
+    let _ = StretchBlt(
+        hdc,
+        origin.x,
+        origin.y,
+        size,
+        size,
+        Some(state.bright_dc),
+        at.x - LOUPE_CELLS / 2,
+        at.y - LOUPE_CELLS / 2,
+        LOUPE_CELLS,
+        LOUPE_CELLS,
+        SRCCOPY,
+    );
+    let frame = RECT {
+        left: origin.x - 1,
+        top: origin.y - 1,
+        right: origin.x + size + 1,
+        bottom: origin.y + size + 1,
+    };
+    frame_rect(hdc, &frame, 1, WHITE);
+    let centre = (LOUPE_CELLS / 2) * m.loupe_cell;
+    let cell = RECT {
+        left: origin.x + centre,
+        top: origin.y + centre,
+        right: origin.x + centre + m.loupe_cell,
+        bottom: origin.y + centre + m.loupe_cell,
+    };
+    frame_rect(hdc, &cell, 1, state.theme.accent);
+}
+
 fn shortcut_bit(vk: u32) -> Option<u32> {
     match vk as u16 {
         key if key == VK_ESCAPE.0 => Some(0),
-        0x57 => Some(1), // W
-        0x52 => Some(2), // R
         0x46 => Some(3), // F
         0x56 => Some(4), // V
         0x53 => Some(5), // S
@@ -123,6 +222,10 @@ fn shortcut_bit(vk: u32) -> Option<u32> {
         // owns the foreground; the hook is what covers the case where it
         // does not, which is exactly when shortcuts matter most.
         0x44 => Some(6), // D
+        // Held mid-drag to move the selection. Its bit stays set while it is
+        // down, which is how the overlay knows: the guard swallows it before
+        // the window's own key state could see it.
+        0x20 => Some(SPACE_BIT), // Space
         _ => None,
     }
 }
@@ -279,15 +382,7 @@ fn crop_frozen(frozen: &RgbaImage, r: RECT) -> RgbaImage {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Mode {
-    Window,
-    Region,
-}
-
-#[derive(Clone, Copy, PartialEq)]
 enum Btn {
-    Window,
-    Region,
     Screen,
     Record,
     Scroll,
@@ -297,8 +392,6 @@ enum Btn {
 
 fn shortcut_button(vk: u16) -> Option<Btn> {
     match vk {
-        0x57 => Some(Btn::Window), // W
-        0x52 => Some(Btn::Region), // R
         0x46 => Some(Btn::Screen), // F
         0x56 => Some(Btn::Record), // V
         0x53 => Some(Btn::Scroll), // S
@@ -387,7 +480,6 @@ struct State {
     /// reallocate a monitor-sized bitmap.
     back: Option<(HDC, HBITMAP)>,
     font: windows::Win32::Graphics::Gdi::HFONT,
-    mode: Mode,
     buttons: Vec<Button>,
     toolbar_rect: RECT,
     toolbar_hover: i32,
@@ -536,7 +628,8 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-/// The capture toolbar: Window / Region / Screen / close. Snipping-Tool
+/// The capture toolbar: Screen / Record / Scroll / Delay / close. Hovering
+/// picks a window and dragging picks a region, so neither needs a mode. Snipping-Tool
 /// table stakes, drawn in plain GDI.
 unsafe fn draw_toolbar(hdc: HDC, state: &State) {
     let pill = state.toolbar_rect;
@@ -562,10 +655,7 @@ unsafe fn draw_toolbar(hdc: HDC, state: &State) {
     SelectObject(hdc, state.font.into());
     SetBkMode(hdc, TRANSPARENT);
     for (i, b) in state.buttons.iter().enumerate() {
-        let selected = matches!(
-            (b.btn, state.mode),
-            (Btn::Window, Mode::Window) | (Btn::Region, Mode::Region)
-        ) || (b.btn == Btn::Record && state.recording)
+        let selected = (b.btn == Btn::Record && state.recording)
             || (b.btn == Btn::Scroll && state.scrolling)
             || (b.btn == Btn::Delay && (state.delayed || state.delay_list_open));
         // Accent fill plus accent_text, the same pair settings and recdone
@@ -773,6 +863,11 @@ unsafe fn paint(hdc: HDC, state: &State) {
             (to.y + m.readout_offset).min(state.height - m.readout_h),
         );
         let _ = TextOutW(hdc, tx, ty, &label);
+        draw_loupe(hdc, state, to);
+    } else if let Some(start) = state.pressed {
+        // Pressed but not dragging yet: the loupe is for placing the first
+        // corner.
+        draw_loupe(hdc, state, start);
     } else if let Some(i) = state.hover {
         let r = state.windows[i].rect;
         bright(hdc, &r);
@@ -788,15 +883,6 @@ unsafe fn paint(hdc: HDC, state: &State) {
 /// Toolbar button actions, shared by clicks and keyboard shortcuts.
 unsafe fn press_button(hwnd: HWND, state: &mut State, btn: Btn) {
     match btn {
-        Btn::Window => {
-            state.mode = Mode::Window;
-            let _ = InvalidateRect(Some(hwnd), None, false);
-        }
-        Btn::Region => {
-            state.mode = Mode::Region;
-            state.hover = None;
-            let _ = InvalidateRect(Some(hwnd), None, false);
-        }
         Btn::Screen => {
             // The monitor under the cursor.
             let mut pt = POINT::default();
@@ -937,8 +1023,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     return LRESULT(0);
                 }
                 if let Some(start) = state.pressed {
-                    if state.drag_to.is_some()
-                        || (pt.x - start.x).abs() > DRAG_THRESHOLD
+                    if let Some(to) = state.drag_to {
+                        let (start, to) =
+                            drag_step(start, to, pt, space_held(), (state.width, state.height));
+                        state.pressed = Some(start);
+                        state.drag_to = Some(to);
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    } else if (pt.x - start.x).abs() > DRAG_THRESHOLD
                         || (pt.y - start.y).abs() > DRAG_THRESHOLD
                     {
                         state.drag_to = Some(pt);
@@ -957,16 +1048,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                 } else {
-                    let hover = if state.mode == Mode::Window {
-                        state.windows.iter().position(|e| {
-                            pt.x >= e.rect.left
-                                && pt.x < e.rect.right
-                                && pt.y >= e.rect.top
-                                && pt.y < e.rect.bottom
-                        })
-                    } else {
-                        None
-                    };
+                    let hover = state.windows.iter().position(|e| {
+                        pt.x >= e.rect.left
+                            && pt.x < e.rect.right
+                            && pt.y >= e.rect.top
+                            && pt.y < e.rect.bottom
+                    });
                     if hover != state.hover || state.toolbar_hover != -1 {
                         state.hover = hover;
                         state.toolbar_hover = -1;
@@ -1028,6 +1115,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // Toolbar clicks act on button-up, never start a drag.
                 if !in_rect(&state.toolbar_rect, pt.x, pt.y) {
                     state.pressed = Some(pt);
+                    // Shows the loupe at the press.
+                    let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             }
             LRESULT(0)
@@ -1203,7 +1292,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // list (left over from a right-click before a shortcut) must
                 // not linger on top of it.
                 close_delay_list(hwnd, state);
-                if key == VK_ESCAPE.0 {
+                if key == VK_ESCAPE.0 && state.pressed.is_some() {
+                    // A misplaced drag costs the drag, not the whole capture
+                    // and its freeze. The next Esc closes.
+                    state.pressed = None;
+                    state.drag_to = None;
+                    state.suppress_next_click = true;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                } else if key == VK_ESCAPE.0 {
                     finish(hwnd, state, None);
                 } else if let Some(button) = shortcut_button(key) {
                     press_button(hwnd, state, button);
@@ -1567,9 +1663,7 @@ pub fn select(delayed: bool, delay_secs: u32) -> Result<Option<(Selection, HMONI
         // The row is actions, not only modes: Close already lives here, and
         // "capture after Ns" belongs beside it.
         let delay_label = format!("\u{23F1} {}s", crate::delay::sanitize(delay_secs));
-        let specs: [(&str, Btn); 7] = [
-            ("Window", Btn::Window),
-            ("Region", Btn::Region),
+        let specs: [(&str, Btn); 5] = [
             ("Screen", Btn::Screen),
             ("\u{25CF} Record", Btn::Record),
             ("\u{2193} Scroll", Btn::Scroll),
@@ -1657,7 +1751,6 @@ pub fn select(delayed: bool, delay_secs: u32) -> Result<Option<(Selection, HMONI
             selection: None,
             back: None,
             font,
-            mode: Mode::Window,
             buttons,
             toolbar_rect,
             toolbar_hover: -1,
@@ -2011,8 +2104,10 @@ mod tests {
 
     #[test]
     fn frozen_overlay_shortcuts_map_to_the_visible_toolbar() {
-        assert!(matches!(shortcut_button(0x57), Some(Btn::Window)));
-        assert!(matches!(shortcut_button(0x52), Some(Btn::Region)));
+        // W and R were Window and Region modes, which did nothing a hover
+        // or a drag does not already do.
+        assert!(shortcut_button(0x57).is_none());
+        assert!(shortcut_button(0x52).is_none());
         assert!(matches!(shortcut_button(0x46), Some(Btn::Screen)));
         assert!(matches!(shortcut_button(0x56), Some(Btn::Record)));
         assert!(matches!(shortcut_button(0x53), Some(Btn::Scroll)));
@@ -2031,7 +2126,7 @@ mod tests {
         assert!(matches!(shortcut_button(0x44), Some(Btn::Delay)));
         // Every shortcut_button key must also pass the hook, or it silently
         // works only some of the time.
-        for vk in [0x57u16, 0x52, 0x46, 0x56, 0x53, 0x44] {
+        for vk in [0x46u16, 0x56, 0x53, 0x44] {
             assert!(
                 shortcut_button(vk).is_some() && shortcut_bit(vk as u32).is_some(),
                 "vk {vk:#04x} is not in both shortcut tables"
@@ -2123,5 +2218,71 @@ mod tests {
         // still the topmost row, it is just higher up the screen.
         let values: Vec<u32> = items.iter().map(|(_, s)| *s).collect();
         assert_eq!(values, crate::delay::CHOICES.to_vec());
+    }
+}
+
+#[cfg(test)]
+mod drag_tests {
+    use super::{drag_step, loupe_origin, shortcut_bit, SPACE_BIT};
+    use windows::Win32::Foundation::POINT;
+
+    fn p(x: i32, y: i32) -> POINT {
+        POINT { x, y }
+    }
+
+    #[test]
+    fn without_space_the_far_corner_follows_the_cursor() {
+        let (start, to) = drag_step(p(10, 10), p(50, 40), p(70, 90), false, (1920, 1080));
+        assert_eq!((start, to), (p(10, 10), p(70, 90)));
+    }
+
+    #[test]
+    fn with_space_the_whole_selection_moves() {
+        let (start, to) = drag_step(p(10, 10), p(50, 40), p(80, 60), true, (1920, 1080));
+        assert_eq!((start, to), (p(40, 30), p(80, 60)));
+    }
+
+    #[test]
+    fn a_moved_selection_stays_on_the_overlay() {
+        // Pushed past the top-left.
+        let (start, to) = drag_step(p(10, 10), p(50, 40), p(-500, -500), true, (1920, 1080));
+        assert_eq!((start, to), (p(0, 0), p(40, 30)));
+        // And past the bottom-right, whichever corner is the anchor.
+        let (start, to) = drag_step(
+            p(1900, 1070),
+            p(1850, 1000),
+            p(4000, 4000),
+            true,
+            (1920, 1080),
+        );
+        assert_eq!((start, to), (p(1920, 1080), p(1870, 1010)));
+    }
+
+    #[test]
+    fn the_loupe_sits_below_right_and_flips_at_the_edges() {
+        let bounds = (1920, 1080);
+        assert_eq!(loupe_origin(p(100, 100), 120, 14, 31, bounds), p(114, 145));
+        // Near the right edge it goes left of the cursor.
+        assert_eq!(
+            loupe_origin(p(1880, 100), 120, 14, 31, bounds).x,
+            1880 - 14 - 120
+        );
+        // Near the bottom it goes above.
+        assert_eq!(
+            loupe_origin(p(100, 1000), 120, 14, 31, bounds).y,
+            1000 - 14 - 120
+        );
+        // Never off the overlay.
+        let corner = loupe_origin(p(5, 5), 120, 14, 31, (100, 100));
+        assert_eq!(corner, p(0, 0));
+    }
+
+    #[test]
+    fn space_reaches_the_overlay_through_the_keyboard_guard() {
+        assert_eq!(shortcut_bit(0x20), Some(SPACE_BIT));
+        // Its bit is not one a shortcut already uses.
+        for vk in [0x1Bu32, 0x46, 0x56, 0x53, 0x44] {
+            assert_ne!(shortcut_bit(vk), Some(SPACE_BIT));
+        }
     }
 }
