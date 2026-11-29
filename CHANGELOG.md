@@ -2,6 +2,47 @@
 
 Notable changes to Matteshot. Releases before 0.21.0 are listed on [GitHub Releases](https://github.com/btsouth/matteshot/releases).
 
+## 0.22.0 (2026-11-29)
+
+### New
+
+- Redaction has two styles. Mosaic now uses blocks big enough that the text underneath cannot be read back, and Solid paints an opaque box. Pick one with the Mosaic and Solid buttons while Blur is selected, or switch an existing redaction.
+- Redo in both editors with Ctrl+Y or Ctrl+Shift+Z.
+- Zoom in the screenshot editor: Ctrl+mouse wheel, Ctrl+Plus and Ctrl+Minus, up to 800%. Ctrl+0 fits the picture again. Scroll, middle-drag or hold Space and drag to move around.
+- Settings has a capture shortcut that opens the capture overlay, like PrtScn. The old shortcut row is now called Window shortcut.
+- While dragging out a region, a magnifier shows the pixels under the corner, and holding Space moves the whole selection.
+- In the picker, Del throws the capture away: the saved file, its History entry and the copy on the clipboard. Up and Down also move between styles.
+- Pressing T in the picker takes the unedited copy back off the clipboard, unless you have copied something else since.
+- Padding and aspect chosen in the editor are remembered for the next capture.
+
+### Changed
+
+- The capture overlay no longer has Window and Region buttons. Hovering already picks a window and dragging already picks a region.
+- The Render quality setting is gone. Exports are never upscaled.
+- The custom output size in Settings is typed straight into the Custom button.
+
+### Fixed
+
+- Alt+PrtScn, Win+PrtScn and other PrtScn combinations go to Windows again. Only PrtScn and Shift+PrtScn open Matteshot.
+- A key held down while the capture overlay opened (Shift, Ctrl, Alt or Win) no longer stays stuck after it closes.
+- Delayed capture now captures the menu you opened during the countdown.
+- The capture toolbar, picker, countdown and recording controls are the right size on 150% and 200% displays.
+- Very tall scrolling captures no longer use several GB of memory to save.
+- The editor preview cuts off captions and arrows at the picture edge the same way the saved image does.
+- Text captions keep their own color, so the next arrow or box is not turned white.
+- Ctrl+S saves. Ctrl+A, Ctrl+R, Ctrl+T, Ctrl+B and Ctrl+P no longer pick a drawing tool.
+- Closing a tab or the editor with unsaved annotations or a crop now asks first.
+- A recording that hits a capture error partway through keeps what was recorded instead of deleting it.
+- Diagnostics no longer include file paths.
+- The picker no longer cuts off its hint line on short, wide captures.
+- Pressing one of Matteshot's own shortcuts while setting a new one in Settings no longer starts a capture.
+- The notes next to the shortcut buttons in Settings fit in the window.
+- Updated a cryptography library used to check update signatures (RUSTSEC-2026-0620).
+
+### For people who host their own share server
+
+- Videos can be seeked in Safari, downloads have proper file names, and shared links show a preview in chat apps.
+
 ## 0.21.1 (2026-09-27)
 
 - Settings saved as UTF-8 with a byte-order mark, including files written by Windows PowerShell 5.1, now load correctly. Previously, Matteshot fell back to defaults, turning off PrtScn capture and clearing the capture shortcut in the app.
