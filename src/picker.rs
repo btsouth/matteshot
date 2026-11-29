@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Gdi::{
     GetDC, GetMonitorInfoW, GetTextExtentPoint32W, InvalidateRect, ReleaseDC, SelectObject,
     SetBkMode, SetTextColor, SetWindowRgn, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     CLEARTYPE_QUALITY, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
-    FF_DONTCARE, HDC, HFONT, HMONITOR, MONITORINFO, PAINTSTRUCT, SIZE, SRCCOPY, TRANSPARENT,
+    FF_DONTCARE, HDC, HFONT, HMONITOR, MONITORINFO, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
