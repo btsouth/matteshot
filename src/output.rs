@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use image::{ImageFormat, RgbaImage};
-use windows::core::{w, HRESULT, HSTRING, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GlobalFree, ERROR_INVALID_PARAMETER, HANDLE, HWND, STILL_ACTIVE,
 };
@@ -234,7 +234,7 @@ fn process_may_be_running(pid: u32) -> Option<bool> {
     let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
         Ok(handle) => handle,
         Err(error) => {
-            return if error.code() == HRESULT::from_win32(ERROR_INVALID_PARAMETER.0) {
+            return if error.code() == ERROR_INVALID_PARAMETER.to_hresult() {
                 Some(false)
             } else {
                 None

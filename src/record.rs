@@ -1492,7 +1492,7 @@ mod tests {
             ))
             .context("read video metadata"),
             anyhow::Error::from(windows::core::Error::from(
-                windows::core::HRESULT::from_win32(ERROR_SHARING_VIOLATION.0),
+                ERROR_SHARING_VIOLATION.to_hresult(),
             ))
             .context("decode finalized video"),
         ]
