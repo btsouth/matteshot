@@ -1779,9 +1779,7 @@ mod tests {
         .context("read video metadata");
         for error in [
             locked,
-            mf(windows::core::HRESULT::from_win32(
-                ERROR_SHARING_VIOLATION.0,
-            )),
+            mf(ERROR_SHARING_VIOLATION.to_hresult()),
             mf(CO_E_NOTINITIALIZED),
             mf(MF_E_TOPO_CODEC_NOT_FOUND),
         ] {
